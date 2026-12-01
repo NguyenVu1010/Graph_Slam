@@ -8,6 +8,7 @@
 #include "mss2d/pose2.hpp"
 #include "mss2d/small_matrix.hpp"
 #include "mss2d/status.hpp"
+#include "mss2d/work_meter.hpp"
 
 namespace mss2d {
 
@@ -119,7 +120,11 @@ struct SolveReport {
 /// static storage. Single-threaded.
 ///
 /// Steppable: begin_solve() orders the graph, each step() runs one LM iteration (assemble,
-/// factor, solve, accept or reject), so a caller can spread a solve over idle slices.
+/// factor, solve, accept or reject), and advance() resumes the solve in atomic chunks under a
+/// WorkMeter (docs/backend.md section 7: a row zeroed, an edge assembled or costed, one factor
+/// entry, one row of a triangular solve, a node retracted), so a caller can spread even one
+/// iteration over several slices. Every path runs the same arithmetic in the same order:
+/// solve(), step() and advance() give bit-identical results.
 /// Nodes and edges must not change between begin_solve() and the end of the solve.
 class PoseGraph {
  public:
@@ -144,10 +149,22 @@ class PoseGraph {
   /// Sum over active edges of the (robust, for loop edges) cost at the current estimate.
   double cost() const;
 
-  /// Orders the variables and sizes the envelope. kRunning on success.
+  /// Work units (docs/backend.md section 7) of the atomic chunks.
+  static constexpr int kAssembleUnitsPerEdge = 48;
+  static constexpr int kCostUnitsPerEdge = 16;
+  static constexpr int kRetractUnitsPerNode = 16;
+  /// begin_solve() is one atomic chunk of about this many units per node and edge.
+  static constexpr int kOrderUnitsPerItem = 4;
+
+  /// Orders the variables and sizes the envelope. kRunning on success; the initial cost is
+  /// computed by the first step() or advance().
   SolveStatus begin_solve();
-  /// One LM iteration; kRunning while not finished.
+  /// One LM iteration (the rest of it after advance()); kRunning while not finished.
   SolveStatus step();
+  /// Resumes the current solve until it finishes or `meter` is exhausted; kRunning while
+  /// not finished. Units: one per entry zeroed, per multiply-add of the factor and the
+  /// triangular solves and per variable damped, plus the per-edge and per-node constants.
+  SolveStatus advance(WorkMeter& meter);
   /// begin_solve() then step() until it finishes.
   SolveReport solve();
   /// Report of the current or last solve.
@@ -164,10 +181,13 @@ class PoseGraph {
   /// Envelope size (doubles) of the insertion order (natural) or of the current pos_.
   long envelope_entries(bool natural) const;
   bool build_envelope();
-  void assemble(double lambda);
+  void assemble_edge(const GraphEdge& e);
   void add_block(int pi, int pj, const Mat3d& m);
-  bool factor();
-  void solve_in_place();
+  /// Entry (r, c), c <= r, of the skyline Cholesky; false on a non-positive pivot.
+  bool factor_entry(int r, int c);
+  /// Runs chunks until the current LM iteration ends (true) or the meter is exhausted.
+  bool run_iteration(WorkMeter& meter);
+  void decide();
   int idx(int r, int c) const {
     return off_[static_cast<std::size_t>(r)] + c - first_[static_cast<std::size_t>(r)];
   }
@@ -194,6 +214,25 @@ class PoseGraph {
   double lambda_ = 0.0;
   double cost_ = 0.0;
   SolveReport report_{};
+  // Resumable iteration.
+  enum class Phase : std::uint8_t {
+    kInitialCost = 0,  ///< cost at the start, edge by edge
+    kStart,            ///< count the iteration
+    kZero,             ///< zero one row of H and b
+    kEdges,            ///< assemble one edge; then damp
+    kFactor,           ///< one factor entry (cur_, cur_c_)
+    kForward,          ///< one row of L y = b
+    kBackward,         ///< one row of L^T x = y
+    kRetract,          ///< one node
+    kCost,             ///< cost of the step, edge by edge
+    kDecide,           ///< accept or reject
+  };
+  Phase phase_ = Phase::kInitialCost;
+  int cur_ = 0;       ///< row, edge or node cursor
+  int cur_c_ = 0;     ///< factor column
+  double acc_ = 0.0;  ///< cost being summed
+  double max_step_ = 0.0;
+  bool factor_ok_ = false;
 };
 
 }  // namespace mss2d

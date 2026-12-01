@@ -151,5 +151,38 @@ TEST(NoAlloc, BackendNodesLoopsAndSolvesDoNotAllocate) {
   EXPECT_EQ(after - before, 0);
 }
 
+TEST(NoAlloc, BackendIntakeAndSmallSlicesDoNotAllocate) {
+  Config cfg;
+  cfg.submap.scans_per_submap = 4;
+  cfg.loop.min_path_m = 0.0F;
+  ASSERT_TRUE(cfg.validate().is_ok());
+  auto fe = std::make_unique<FrontEnd>(cfg, nullptr);
+  auto be = std::make_unique<Backend>(cfg);
+  auto scan = std::make_unique<Scan2d>();
+  sim::make_scan(sim::room_world(), Pose2T<double>(0.2, -0.1, 0.3), 720, 12.0, 0.0, 1, *scan);
+
+  const long before = g_news.load();
+  for (int k = 0; k < 16; ++k) {
+    for (int j = 0; j < 20; ++j) {
+      ImuSample2d s;
+      s.t = Timestamp{k * 100000000LL + j * 5000000LL};
+      fe->on_imu(s);
+    }
+    scan->t_start = Timestamp{k * 100000000LL};
+    fe->on_scan(*scan);
+    be->intake(*fe);
+    (void)be->run_slice(*fe, SliceBudget::units(20000));
+  }
+  while (!be->idle()) {
+    (void)be->run_slice(*fe, SliceBudget::units(20000));
+  }
+  const long after = g_news.load();
+
+  EXPECT_GT(be->stats().n_nodes, 3U);
+  EXPECT_GT(be->stats().n_loops, 0U);
+  EXPECT_GT(be->stats().n_refused_queue, 0U);
+  EXPECT_EQ(after - before, 0);
+}
+
 }  // namespace
 }  // namespace mss2d

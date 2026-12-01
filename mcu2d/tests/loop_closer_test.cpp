@@ -117,6 +117,52 @@ TEST(LoopMatcher, RecoversAKnownPoseFromAWrongGuessInsideTheWindow) {
   EXPECT_LT(err_yaw, 0.01);
 }
 
+TEST(LoopMatcher, ResumedOneChunkAtATimeIsBitIdenticalToTheWholeMatch) {
+  const Config cfg;
+  const sim::World w = sim::room_world();
+  auto grid = build_map(w, cfg, {P(0.0, 0.0, 0.0), P(0.5, 0.3, 0.2)});
+  auto map = std::make_unique<CompactSubmap>();
+  compact_submap(*grid, *map);
+  auto whole = std::make_unique<LoopMatcher>(cfg);
+  auto sliced = std::make_unique<LoopMatcher>(cfg);
+  const P truth(0.8, -0.4, 0.5);
+  auto pts = query(w, cfg, truth);
+  const Pose2 guess = to_float(truth * P(0.6, -0.5, 0.2));
+  const LoopMatch a = whole->match(*map, *pts, guess, 1.5F, 0.35F);
+
+  // A budget of one unit: every run() does exactly one atomic chunk.
+  sliced->begin(*map, pts->pts.data(), static_cast<int>(pts->count), guess, 1.5F, 0.35F);
+  int calls = 0;
+  std::int64_t total = 0;
+  std::int64_t max_chunk = 0;
+  bool done = false;
+  while (!done) {
+    WorkMeter m(SliceBudget::units(1));
+    done = sliced->run(m);
+    ++calls;
+    total += m.used();
+    max_chunk = std::max(max_chunk, m.used());
+  }
+  const LoopMatch& b = sliced->result();
+  std::printf("[ loop slice ] %d chunks, %lld units (1.5 m, 20 deg window), largest chunk %lld\n",
+              calls,
+              static_cast<long long>(total),
+              static_cast<long long>(max_chunk));
+  EXPECT_EQ(a.status, LoopStatus::kAccepted);
+  EXPECT_EQ(b.status, a.status);
+  EXPECT_EQ(b.T_s_l.x, a.T_s_l.x);
+  EXPECT_EQ(b.T_s_l.y, a.T_s_l.y);
+  EXPECT_EQ(b.T_s_l.yaw, a.T_s_l.yaw);
+  EXPECT_EQ(b.score, a.score);
+  EXPECT_EQ(b.coarse_score, a.coarse_score);
+  EXPECT_EQ(b.eig_ratio, a.eig_ratio);
+  EXPECT_EQ(b.n_points, a.n_points);
+  // Largest chunk at the defaults: a smoothing row of 100 cells, 25 units per occupied cell
+  // (2 600 if all were occupied); a pooling row is 16 x 103 = 1 648.
+  EXPECT_LE(max_chunk, 2600);
+  EXPECT_GT(calls, 1000);
+}
+
 TEST(LoopMatcher, RejectsAScanFromAnotherPlace) {
   const Config cfg;
   auto grid = build_map(sim::room_world(), cfg, {P(0.0, 0.0, 0.0)});

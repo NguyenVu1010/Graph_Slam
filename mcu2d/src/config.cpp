@@ -115,8 +115,8 @@ Status LoopConfig::validate() const {
   if (!(angle_step_rad > 0.0F && angle_step_rad <= 0.1F)) {
     return Status::error("loop.angle_step_rad: must be in (0, 0.1] rad");
   }
-  if (max_query_points < 16 || max_query_points > static_cast<int>(kMaxScanPoints)) {
-    return Status::error("loop.max_query_points: must be in [16, kMaxScanPoints]");
+  if (max_query_points < 16 || max_query_points > kMaxLoopQueryPoints) {
+    return Status::error("loop.max_query_points: must be in [16, kMaxLoopQueryPoints]");
   }
   if (refine_iterations < 1 || refine_iterations > 50) {
     return Status::error("loop.refine_iterations: must be in [1, 50]");

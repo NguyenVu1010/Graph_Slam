@@ -282,117 +282,78 @@ void PoseGraph::add_block(int pi, int pj, const Mat3d& m) {
   }
 }
 
-void PoseGraph::assemble(double lambda) {
-  for (int k = 0; k < off_[static_cast<std::size_t>(n_vars_)]; ++k) {
-    val_[static_cast<std::size_t>(k)] = 0.0;
-  }
-  for (int k = 0; k < n_vars_; ++k) {
-    rhs_[static_cast<std::size_t>(k)] = 0.0;
-  }
-  for (int k = 0; k < n_edges_; ++k) {
-    const GraphEdge& e = edges_[static_cast<std::size_t>(k)];
-    if (!e.active) {
-      continue;
+void PoseGraph::assemble_edge(const GraphEdge& e) {
+  Mat3d Ji;
+  Mat3d Jj;
+  const Pose2d Z(e.Z.x, e.Z.y, e.Z.yaw);
+  const Vec3T<double> r = edge_residual<double>(nodes_[e.i], nodes_[e.j], Z, &Ji, &Jj);
+  Mat3d W = e.info.to_mat();
+  double s = 0.0;
+  for (int a = 0; a < 3; ++a) {
+    for (int b = 0; b < 3; ++b) {
+      s += r[a] * W(a, b) * r[b];
     }
-    Mat3d Ji;
-    Mat3d Jj;
-    const Pose2d Z(e.Z.x, e.Z.y, e.Z.yaw);
-    const Vec3T<double> r = edge_residual<double>(nodes_[e.i], nodes_[e.j], Z, &Ji, &Jj);
-    Mat3d W = e.info.to_mat();
-    double s = 0.0;
+  }
+  double w = 1.0;
+  (void)kernel(e.kind, s, w);
+  for (int a = 0; a < 3; ++a) {
+    for (int b = 0; b < 3; ++b) {
+      W(a, b) *= w;
+    }
+  }
+  const int pi = pos_[e.i];
+  const int pj = pos_[e.j];
+  const Mat3d WJi = mul(W, Ji);
+  const Mat3d WJj = mul(W, Jj);
+  if (pi >= 0) {
+    add_block(pi, pi, at_b(Ji, WJi));
     for (int a = 0; a < 3; ++a) {
+      double g = 0.0;
       for (int b = 0; b < 3; ++b) {
-        s += r[a] * W(a, b) * r[b];
+        g += WJi(b, a) * r[b];
       }
-    }
-    double w = 1.0;
-    (void)kernel(e.kind, s, w);
-    for (int a = 0; a < 3; ++a) {
-      for (int b = 0; b < 3; ++b) {
-        W(a, b) *= w;
-      }
-    }
-    const int pi = pos_[e.i];
-    const int pj = pos_[e.j];
-    const Mat3d WJi = mul(W, Ji);
-    const Mat3d WJj = mul(W, Jj);
-    if (pi >= 0) {
-      add_block(pi, pi, at_b(Ji, WJi));
-      for (int a = 0; a < 3; ++a) {
-        double g = 0.0;
-        for (int b = 0; b < 3; ++b) {
-          g += WJi(b, a) * r[b];
-        }
-        rhs_[static_cast<std::size_t>(3 * pi + a)] -= g;
-      }
-    }
-    if (pj >= 0) {
-      add_block(pj, pj, at_b(Jj, WJj));
-      for (int a = 0; a < 3; ++a) {
-        double g = 0.0;
-        for (int b = 0; b < 3; ++b) {
-          g += WJj(b, a) * r[b];
-        }
-        rhs_[static_cast<std::size_t>(3 * pj + a)] -= g;
-      }
-    }
-    if (pi >= 0 && pj >= 0) {
-      if (pi > pj) {
-        add_block(pi, pj, at_b(Ji, WJj));
-      } else {
-        add_block(pj, pi, at_b(Jj, WJi));
-      }
+      rhs_[static_cast<std::size_t>(3 * pi + a)] -= g;
     }
   }
-  // Marquardt damping: H + lambda diag(H).
-  for (int r = 0; r < n_vars_; ++r) {
-    val_[static_cast<std::size_t>(idx(r, r))] *= 1.0 + lambda;
+  if (pj >= 0) {
+    add_block(pj, pj, at_b(Jj, WJj));
+    for (int a = 0; a < 3; ++a) {
+      double g = 0.0;
+      for (int b = 0; b < 3; ++b) {
+        g += WJj(b, a) * r[b];
+      }
+      rhs_[static_cast<std::size_t>(3 * pj + a)] -= g;
+    }
+  }
+  if (pi >= 0 && pj >= 0) {
+    if (pi > pj) {
+      add_block(pi, pj, at_b(Ji, WJj));
+    } else {
+      add_block(pj, pi, at_b(Jj, WJi));
+    }
   }
 }
 
-bool PoseGraph::factor() {
+bool PoseGraph::factor_entry(int r, int c) {
   // Row-wise skyline Cholesky H = L L^T in place; L(r, c) = 0 left of first_[r].
-  for (int r = 0; r < n_vars_; ++r) {
-    const int fr = first_[static_cast<std::size_t>(r)];
-    for (int c = fr; c <= r; ++c) {
-      const int fc = first_[static_cast<std::size_t>(c)];
-      const int k0 = fr > fc ? fr : fc;
-      double s = val_[static_cast<std::size_t>(idx(r, c))];
-      const double* lr = &val_[static_cast<std::size_t>(idx(r, k0))];
-      const double* lc = &val_[static_cast<std::size_t>(idx(c, k0))];
-      for (int k = 0; k < c - k0; ++k) {
-        s -= lr[k] * lc[k];
-      }
-      if (c < r) {
-        val_[static_cast<std::size_t>(idx(r, c))] = s / val_[static_cast<std::size_t>(idx(c, c))];
-      } else {
-        if (!(s > 0.0)) {
-          return false;
-        }
-        val_[static_cast<std::size_t>(idx(r, r))] = std::sqrt(s);
-      }
-    }
+  const int fr = first_[static_cast<std::size_t>(r)];
+  const int fc = first_[static_cast<std::size_t>(c)];
+  const int k0 = fr > fc ? fr : fc;
+  double s = val_[static_cast<std::size_t>(idx(r, c))];
+  const double* lr = &val_[static_cast<std::size_t>(idx(r, k0))];
+  const double* lc = &val_[static_cast<std::size_t>(idx(c, k0))];
+  for (int k = 0; k < c - k0; ++k) {
+    s -= lr[k] * lc[k];
   }
+  if (c < r) {
+    val_[static_cast<std::size_t>(idx(r, c))] = s / val_[static_cast<std::size_t>(idx(c, c))];
+    return true;
+  }
+  if (!(s > 0.0)) {
+    return false;
+  }
+  val_[static_cast<std::size_t>(idx(r, r))] = std::sqrt(s);
   return true;
-}
-
-void PoseGraph::solve_in_place() {
-  // L y = rhs, then L^T x = y (column sweep), both in rhs_.
-  for (int r = 0; r < n_vars_; ++r) {
-    const int fr = first_[static_cast<std::size_t>(r)];
-    double s = rhs_[static_cast<std::size_t>(r)];
-    for (int k = fr; k < r; ++k) {
-      s -= val_[static_cast<std::size_t>(idx(r, k))] * rhs_[static_cast<std::size_t>(k)];
-    }
-    rhs_[static_cast<std::size_t>(r)] = s / val_[static_cast<std::size_t>(idx(r, r))];
-  }
-  for (int r = n_vars_ - 1; r >= 0; --r) {
-    const double x = rhs_[static_cast<std::size_t>(r)] / val_[static_cast<std::size_t>(idx(r, r))];
-    rhs_[static_cast<std::size_t>(r)] = x;
-    for (int k = first_[static_cast<std::size_t>(r)]; k < r; ++k) {
-      rhs_[static_cast<std::size_t>(k)] -= val_[static_cast<std::size_t>(idx(r, k))] * x;
-    }
-  }
 }
 
 SolveStatus PoseGraph::begin_solve() {
@@ -407,35 +368,191 @@ SolveStatus PoseGraph::begin_solve() {
     return report_.status;
   }
   lambda_ = static_cast<double>(cfg_.initial_lambda);
-  cost_ = cost();
-  report_.initial_cost = cost_;
-  report_.final_cost = cost_;
+  phase_ = Phase::kInitialCost;
+  cur_ = 0;
+  acc_ = 0.0;
   report_.status = SolveStatus::kRunning;
   return report_.status;
 }
 
 SolveStatus PoseGraph::step() {
-  if (report_.status != SolveStatus::kRunning) {
-    return report_.status;
+  WorkMeter unlimited;
+  if (report_.status == SolveStatus::kRunning) {
+    (void)run_iteration(unlimited);
   }
-  ++report_.iterations;
-  assemble(lambda_);
+  return report_.status;
+}
+
+SolveStatus PoseGraph::advance(WorkMeter& meter) {
+  while (report_.status == SolveStatus::kRunning && !meter.exhausted()) {
+    (void)run_iteration(meter);
+  }
+  return report_.status;
+}
+
+bool PoseGraph::run_iteration(WorkMeter& meter) {
+  // One LM iteration (the initial cost first, on the first call), in atomic chunks: a row
+  // zeroed, an edge assembled, the damping, a factor entry, a row of each triangular solve,
+  // a node retracted, an edge costed, the decision.
+  while (!meter.exhausted()) {
+    switch (phase_) {
+      case Phase::kInitialCost:
+        if (cur_ < n_edges_) {
+          const GraphEdge& e = edges_[static_cast<std::size_t>(cur_++)];
+          if (e.active) {
+            double w = 0.0;
+            acc_ += edge_cost(e, w);
+          }
+          meter.spend(kCostUnitsPerEdge);
+        } else {
+          cost_ = acc_;
+          report_.initial_cost = cost_;
+          report_.final_cost = cost_;
+          phase_ = Phase::kStart;
+        }
+        break;
+      case Phase::kStart:
+        ++report_.iterations;
+        cur_ = 0;
+        phase_ = Phase::kZero;
+        meter.spend(1);
+        break;
+      case Phase::kZero: {
+        const int r = cur_;
+        for (int k = off_[static_cast<std::size_t>(r)]; k < off_[static_cast<std::size_t>(r + 1)];
+             ++k) {
+          val_[static_cast<std::size_t>(k)] = 0.0;
+        }
+        rhs_[static_cast<std::size_t>(r)] = 0.0;
+        meter.spend(off_[static_cast<std::size_t>(r + 1)] - off_[static_cast<std::size_t>(r)] + 1);
+        if (++cur_ >= n_vars_) {
+          cur_ = 0;
+          phase_ = Phase::kEdges;
+        }
+        break;
+      }
+      case Phase::kEdges:
+        if (cur_ < n_edges_) {
+          const GraphEdge& e = edges_[static_cast<std::size_t>(cur_++)];
+          if (e.active) {
+            assemble_edge(e);
+            meter.spend(kAssembleUnitsPerEdge);
+          } else {
+            meter.spend(1);
+          }
+        } else {
+          // Marquardt damping: H + lambda diag(H).
+          for (int r = 0; r < n_vars_; ++r) {
+            val_[static_cast<std::size_t>(idx(r, r))] *= 1.0 + lambda_;
+          }
+          meter.spend(n_vars_);
+          cur_ = 0;
+          cur_c_ = first_[0];
+          phase_ = Phase::kFactor;
+        }
+        break;
+      case Phase::kFactor: {
+        const int r = cur_;
+        const int c = cur_c_;
+        const int fr = first_[static_cast<std::size_t>(r)];
+        const int fc = first_[static_cast<std::size_t>(c)];
+        meter.spend(c - (fr > fc ? fr : fc) + 1);
+        if (!factor_entry(r, c)) {
+          factor_ok_ = false;
+          phase_ = Phase::kDecide;
+          break;
+        }
+        if (++cur_c_ > r) {
+          if (++cur_ >= n_vars_) {
+            factor_ok_ = true;
+            cur_ = 0;
+            phase_ = Phase::kForward;
+          } else {
+            cur_c_ = first_[static_cast<std::size_t>(cur_)];
+          }
+        }
+        break;
+      }
+      case Phase::kForward: {
+        // L y = rhs, in rhs_.
+        const int r = cur_;
+        const int fr = first_[static_cast<std::size_t>(r)];
+        double s = rhs_[static_cast<std::size_t>(r)];
+        for (int k = fr; k < r; ++k) {
+          s -= val_[static_cast<std::size_t>(idx(r, k))] * rhs_[static_cast<std::size_t>(k)];
+        }
+        rhs_[static_cast<std::size_t>(r)] = s / val_[static_cast<std::size_t>(idx(r, r))];
+        meter.spend(r - fr + 1);
+        if (++cur_ >= n_vars_) {
+          cur_ = n_vars_ - 1;
+          phase_ = Phase::kBackward;
+        }
+        break;
+      }
+      case Phase::kBackward: {
+        // L^T x = y, column sweep, in rhs_.
+        const int r = cur_;
+        const double x =
+            rhs_[static_cast<std::size_t>(r)] / val_[static_cast<std::size_t>(idx(r, r))];
+        rhs_[static_cast<std::size_t>(r)] = x;
+        for (int k = first_[static_cast<std::size_t>(r)]; k < r; ++k) {
+          rhs_[static_cast<std::size_t>(k)] -= val_[static_cast<std::size_t>(idx(r, k))] * x;
+        }
+        meter.spend(r - first_[static_cast<std::size_t>(r)] + 1);
+        if (--cur_ < 0) {
+          cur_ = 1;
+          max_step_ = 0.0;
+          phase_ = Phase::kRetract;
+        }
+        break;
+      }
+      case Phase::kRetract: {
+        const int v = cur_;
+        const int p = pos_[static_cast<std::size_t>(v)];
+        Vec3T<double> d;
+        for (int a = 0; a < 3; ++a) {
+          d[a] = rhs_[static_cast<std::size_t>(3 * p + a)];
+          max_step_ = std::abs(d[a]) > max_step_ ? std::abs(d[a]) : max_step_;
+        }
+        backup_[static_cast<std::size_t>(v)] = nodes_[static_cast<std::size_t>(v)];
+        nodes_[static_cast<std::size_t>(v)] = nodes_[static_cast<std::size_t>(v)] * Pose2d::exp(d);
+        meter.spend(kRetractUnitsPerNode);
+        if (++cur_ >= n_nodes_) {
+          cur_ = 0;
+          acc_ = 0.0;
+          phase_ = Phase::kCost;
+        }
+        break;
+      }
+      case Phase::kCost:
+        if (cur_ < n_edges_) {
+          const GraphEdge& e = edges_[static_cast<std::size_t>(cur_++)];
+          if (e.active) {
+            double w = 0.0;
+            acc_ += edge_cost(e, w);
+          }
+          meter.spend(kCostUnitsPerEdge);
+        } else {
+          phase_ = Phase::kDecide;
+        }
+        break;
+      case Phase::kDecide:
+        decide();
+        meter.spend(n_nodes_);
+        phase_ = Phase::kStart;
+        return true;
+    }
+  }
+  return false;
+}
+
+void PoseGraph::decide() {
+  // Accept or reject the step (factor_ok_: it was solved and retracted, acc_ is its cost).
   bool accepted = false;
   double max_step = 0.0;
-  double new_cost = cost_;
-  if (factor()) {
-    solve_in_place();
-    for (int v = 1; v < n_nodes_; ++v) {
-      const int p = pos_[static_cast<std::size_t>(v)];
-      Vec3T<double> d;
-      for (int a = 0; a < 3; ++a) {
-        d[a] = rhs_[static_cast<std::size_t>(3 * p + a)];
-        max_step = std::abs(d[a]) > max_step ? std::abs(d[a]) : max_step;
-      }
-      backup_[static_cast<std::size_t>(v)] = nodes_[static_cast<std::size_t>(v)];
-      nodes_[static_cast<std::size_t>(v)] = nodes_[static_cast<std::size_t>(v)] * Pose2d::exp(d);
-    }
-    new_cost = cost();
+  const double new_cost = acc_;
+  if (factor_ok_) {
+    max_step = max_step_;
     accepted = new_cost <= cost_;
     if (!accepted) {
       for (int v = 1; v < n_nodes_; ++v) {
@@ -444,7 +561,7 @@ SolveStatus PoseGraph::step() {
     }
   } else if (lambda_ >= kLambdaMax) {
     report_.status = SolveStatus::kNotPositiveDefinite;
-    return report_.status;
+    return;
   }
 
   if (accepted) {
@@ -455,20 +572,19 @@ SolveStatus PoseGraph::step() {
     if (max_step < static_cast<double>(cfg_.converged_step) ||
         decrease <= static_cast<double>(cfg_.converged_rel_cost) * cost_) {
       report_.status = SolveStatus::kConverged;
-      return report_.status;
+      return;
     }
   } else {
     lambda_ = lambda_ * kLambdaFactor < kLambdaMax ? lambda_ * kLambdaFactor : kLambdaMax;
     // A rejected step this small means the estimate cannot improve any more.
     if (max_step > 0.0 && max_step < static_cast<double>(cfg_.converged_step)) {
       report_.status = SolveStatus::kConverged;
-      return report_.status;
+      return;
     }
   }
   if (report_.iterations >= cfg_.max_iterations) {
     report_.status = SolveStatus::kMaxIterations;
   }
-  return report_.status;
 }
 
 SolveReport PoseGraph::solve() {
