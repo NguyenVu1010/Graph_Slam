@@ -135,11 +135,29 @@ struct RunResult {
   std::vector<Pose2d> optimized;
   std::vector<double> node_ms;   ///< Backend::on_scan_done wall time when it added a node
   std::vector<double> solve_ms;  ///< ... when it also solved
+
+  // Superloop model (BackendRun::units_per_scan limited) only.
+  std::vector<double> intake_us;          ///< Backend::intake wall time per scan
+  std::vector<double> slice_us;           ///< Backend::run_slice wall time per scan
+  std::vector<std::int64_t> slice_units;  ///< work units of that slice
+  /// Backend work units spent inside FrontEnd::on_scan and Backend::intake (expected 0).
+  std::int64_t units_outside_slices = 0;
+  int drain_slices = 0;  ///< slices after the last scan until the backend was idle
+};
+
+/// How the backend runs in run_frontend().
+struct BackendRun {
+  bool enabled = false;
+  /// Superloop model: after each scan, Backend::intake() and one Backend::run_slice() of
+  /// this many work units; after the last scan, slices of the same size until it is idle.
+  /// kUnlimitedWork calls Backend::on_scan_done() (run to completion) instead.
+  std::int64_t units_per_scan = kUnlimitedWork;
 };
 
 /// Feeds the sensors through a Merger into a FrontEnd in timestamp order; with `backend`
 /// a Backend runs after every scan and corrects the front end.
 RunResult run_frontend(const Scenario& sc, const Config& cfg, bool backend = false);
+RunResult run_frontend(const Scenario& sc, const Config& cfg, const BackendRun& backend);
 
 struct Metrics {
   double ate_rmse_m = 0.0;  ///< after aligning the first poses (SE(2), no scale)

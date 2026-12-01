@@ -21,19 +21,22 @@ the prediction, one `ScanPose` per scan. `LidarSource` is the driver interface. 
 
 Backend: `PoseGraph` (one SE(2) node per finished submap, odometry edges whose information
 comes from the travelled path and the matcher's degeneracy flags, Cauchy-weighted loop edges,
-Levenberg-Marquardt on a skyline Cholesky in a fixed envelope, steppable per iteration),
+Levenberg-Marquardt on a skyline Cholesky in a fixed envelope, resumable inside an iteration),
 `LoopMatcher` (finished submaps kept as 1-bit 10 cm bitmaps, branch-and-bound correlative
 search plus Gauss-Newton, rejection by score, corridor degeneracy and post-solve chi2) and
-`Backend`, called after every `FrontEnd::on_scan()`, which builds the graph, closes loops,
-solves and hands the correction back through `FrontEnd::apply_correction()`. Config:
-`Config::graph`, `Config::loop`. Algorithm, synthetic evaluation (front end only against the
-graph on a lap with corridor drift), host cost and memory: `docs/backend.md`.
+`Backend`, time-sliced for the superloop: `intake()` after every `FrontEnd::on_scan()` queues
+finished submaps, and `run_slice()` with a budget of deterministic work units (optionally a
+time limit) builds the graph, closes loops, solves and hands the correction back through
+`FrontEnd::apply_correction()`, all resumable between slices; `on_scan_done()` runs it to
+completion. Config: `Config::graph`, `Config::loop`. Algorithm, time slicing, synthetic
+evaluation (front end only against the graph on a lap with corridor drift; ATE against the
+slice budget), host cost and memory: `docs/backend.md`.
 
 Host simulation (`sim/`, not for the MCU): line-segment worlds, trajectories, an RPLIDAR-like
 `SyntheticLidar`, gyro and wheel models, ATE/RPE and TUM output. `mss2d_frontend_eval [--out
 DIR]` runs the synthetic loop and, with `--out`, writes `DIR/estimate.tum` and `DIR/truth.tum`;
 `--revisit --graph` runs the drift lap with and without the backend and also writes
-`DIR/optimized.tum`.
+`DIR/optimized.tum`; `--slice K` runs that backend in slices of K work units.
 
 Host build and test (needs cmake, ninja, libgtest-dev):
 
