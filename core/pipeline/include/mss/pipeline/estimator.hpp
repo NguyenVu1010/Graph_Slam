@@ -36,8 +36,10 @@ namespace mss::pipeline {
 ///
 /// The modules (IMU static initialisation, deskew, scan matching, keyframes, backend::Graph,
 /// ADR-016 keyframe store and map cache, GNSS and wheel factors) follow
-/// docs/derivations/pipeline.md. The loop-closure search runs inside the backend (no loop
-/// thread yet).
+/// docs/derivations/pipeline.md. The loop-closure search (candidates, Scan Context, ICP
+/// verification) runs inside the backend on the sequential path, and on the estimator's loop
+/// thread between start() and stop() with `deterministic: false` and loop_closure.enabled
+/// (ADR-033 decision 9); the backend keeps PCM and adds the loop factors.
 ///
 /// Keyframe-boundary duties of the estimator (contract for imu, odom and backend):
 ///   - keyframe time = scan `t_start`;
@@ -154,8 +156,18 @@ class Estimator {
     std::uint64_t n_backend_prunes_dropped = 0;   ///< prune requests refused (retried next scan)
     std::uint64_t n_backend_updates_dropped = 0;  ///< BackendUpdates refused (update queue full)
     std::uint64_t n_backend_corrections = 0;      ///< backend corrections the front-end applied
-    double push_scan_us_p50 = 0.0;                ///< us, median wall time of push_scan()
-    double push_scan_us_p95 = 0.0;                ///< us, 95th percentile wall time of push_scan()
+    /// ADR-033 loop thread (decision 9; loop_closure.enabled, deterministic: false): keyframes
+    /// whose loop search was not handed over because every loop slot was in flight (refused and
+    /// counted, the backend never waits).
+    std::uint64_t n_loop_requests_dropped = 0;
+    /// Wall time (ms) from a keyframe reaching the backend to a loop of its search entering the
+    /// graph, mean and max over the loops counted in n_loops_accepted (0 without one). On the
+    /// sequential path the search runs inside that keyframe's backend step; with the loop thread
+    /// the result enters at the next keyframe the backend handles (or at stop()).
+    double loop_latency_ms_mean = 0.0;
+    double loop_latency_ms_max = 0.0;
+    double push_scan_us_p50 = 0.0;  ///< us, median wall time of push_scan()
+    double push_scan_us_p95 = 0.0;  ///< us, 95th percentile wall time of push_scan()
   };
 
   /// Builds every module and reserves every buffer: a pool of
@@ -280,14 +292,22 @@ class Estimator {
   /// fallback), never spins. Runs are then not bit-reproducible. Already running: no-op. With
   /// `deterministic: true`: no-op (log line), everything runs in run_once(). Never throws (a
   /// thread that cannot be created is logged and the estimator stays sequential).
+  /// With loop_closure.enabled it also starts the loop thread (ADR-033 decision 9): the backend
+  /// hands each keyframe's loop search to it (kLoopSlots searches in flight; when all are taken
+  /// the search is refused and counted in Stats::n_loop_requests_dropped) and applies the
+  /// verified loops it returns (PCM, loop factor) at the next keyframe it handles. If the loop
+  /// thread cannot be created, the backend searches itself.
   /// Tests: test_estimator_threads (EstimatorThreads.*), Estimator.StartStopAreNoOps.
   void start();
 
-  /// Stops the backend thread: it handles every message queued so far, then it is joined, and
-  /// the updates it sent are applied to the front-end (latest_state() included); afterwards the
-  /// estimator runs sequentially (start() may be called again). flush() does the same at the end
-  /// of data, and the destructor too. No-op without a running thread. Never throws.
-  /// Tests: EstimatorThreads.StartStopJoinCleanly, StalledBackendDoesNotStallFrontEnd.
+  /// Stops the backend thread: it handles every message queued so far and waits for the loop
+  /// searches in flight, whose loops enter the graph; then it is joined, then the loop thread,
+  /// and the updates the backend sent are applied to the front-end (latest_state() included);
+  /// afterwards the estimator runs sequentially (start() may be called again). flush() does the
+  /// same at the end of data, and the destructor too. No-op without a running thread. Never
+  /// throws.
+  /// Tests: EstimatorThreads.StartStopJoinCleanly, StalledBackendDoesNotStallFrontEnd,
+  /// StalledLoopThreadDoesNotStallFrontEndOrBackend.
   void stop();
 
   /// Snapshot of the counters. push_scan percentiles come from a fixed ring holding the

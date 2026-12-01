@@ -83,8 +83,10 @@ and `loops.csv` (`t_i_ns,t_j_ns,state` per loop of the graph snapshot, state `ac
 `deterministic: false` (ADR-033): replayed faster than the sensors, the front-end outruns the
 backend thread, scan-matches against a map many keyframes old and drifts. `bench.json` also
 reports the backend-thread counters `n_backend_keyframes_dropped`, `n_backend_fixes_dropped`,
-`n_backend_prunes_dropped`, `n_backend_updates_dropped`, `n_backend_corrections` and the map
-snapshot counters `n_map_publish_skipped`, `n_map_full_copies`.
+`n_backend_prunes_dropped`, `n_backend_updates_dropped`, `n_backend_corrections`, the map
+snapshot counters `n_map_publish_skipped`, `n_map_full_copies`, the loop-thread counter
+`n_loop_requests_dropped` and the loop latency `loop_latency_ms_mean` / `loop_latency_ms_max`
+(from a keyframe reaching the backend to a loop of its search entering the graph).
 
 `--map-out FILE.pcd` also writes the global map after the replay. The map is every keyframe
 cloud in the keyframe store, placed at the backend's optimised pose at the end of the run, in
@@ -464,7 +466,11 @@ keyframe store, loop closure, GNSS fusion, map writer) on its own thread while t
 in `run_once()` (ADR-033). They talk through lock-free single-producer single-consumer queues; a
 full queue refuses the message and counts it (`n_backend_*_dropped` in `Stats` and `bench.json`)
 instead of blocking the front-end, and the backend's corrections reach the front-end at a scan
-boundary. `flush()` and `stop()` let the backend handle every queued message before they join it.
+boundary. With `loop_closure.enabled` a third thread runs the loop search and verification
+(candidates, Scan Context, ICP); the backend hands it each keyframe's search over a queue (two
+searches in flight at most, then refused and counted in `n_loop_requests_dropped`), keeps PCM and
+adds the verified loops at the next keyframe it handles. `flush()` and `stop()` let the backend
+handle every queued message and every loop search in flight before they join the threads.
 Such runs are not bit-reproducible; baselines and E-02 use `deterministic: true`.
 
 ## Before committing

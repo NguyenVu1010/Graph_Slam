@@ -1,9 +1,11 @@
-// Component tests of the estimator's backend thread (ADR-033, deterministic: false) on the
-// synthetic box world (box_world.hpp, known trajectory): the threaded run tracks the truth like
-// the sequential one, a stalled or slow backend never stalls the front-end (every scan still gets
-// a pose, refused keyframes are counted, stop does not deadlock). Run under ThreadSanitizer in CI
-// (the tsan job, no GTSAM: optimize() fails, so no correction is applied, but every queue, cloud
-// slot and snapshot hand-over runs across the two threads).
+// Component tests of the estimator's backend and loop threads (ADR-033, deterministic: false) on
+// the synthetic box world (box_world.hpp, known trajectory): the threaded run tracks the truth
+// like the sequential one, a stalled or slow backend never stalls the front-end (every scan still
+// gets a pose, refused keyframes are counted, stop does not deadlock); the loop thread finds loops
+// like the sequential search, and a stalled loop thread stalls neither the front-end nor the
+// backend. Run under ThreadSanitizer in CI (the tsan job, no GTSAM: optimize() fails, so no
+// correction is applied, but every queue, cloud slot, loop slot and snapshot hand-over runs
+// across the threads; the loop searches run on the front-end poses there).
 #include <algorithm>
 #include <atomic>
 #include <chrono>
@@ -323,6 +325,215 @@ TEST(EstimatorThreads, StartStopJoinCleanly) {
     Estimator est(cfg);
     est.start();  // the destructor joins
   }
+}
+
+// --- ADR-033 decision 9: the loop thread ---------------------------------------------------------
+
+constexpr const char* kLoopOnYaml = "    loop_closure:\n      enabled: true\n";
+
+// Two laps of the box world with loop closure, sequential and with the backend and loop threads
+// (paced at 4x the sensor rate). The searches run on the loop thread, the backend applies the
+// verified loops at its next keyframe: the threaded run finds loops too and tracks like the
+// sequential one (ADR-033: ATE within 5%, plus the small absolute margin of the box world). In
+// the stub build (ThreadSanitizer job) the searches still run, on the front-end poses
+// (loop_search_without_estimate), so every hand-over between the threads is exercised; no loop
+// can enter the graph there.
+TEST(EstimatorThreads, LoopThreadFindsLoopsLikeSequential) {
+  BoxWorldParams p;
+  p.motion_s = 55.0;  // two laps of the 2 m circle (25.1 s per lap) after the ramp
+  const fs::path dir = test_dir();
+  const Config cfg = box_config(p, false, true, dir, kLoopOnYaml);
+  const auto written = test::write_box_dataset(dir / "data", p);
+  ASSERT_TRUE(written.is_ok()) << written.reason();
+  detail::CoreTestHooks hooks;
+  hooks.loop_search_without_estimate = true;
+  const HooksScope scope(&hooks);
+  const ReplayResult seq = replay(dir / "data", cfg);
+  const ThreadedRun thr = replay_threaded(dir / "data", threaded(cfg), 4.0);
+  print_run("loop thread", p, thr);
+  const Estimator::Stats& s = thr.r.stats;
+  const double ate_seq = trajectory_errors(p, seq.estimates).ate_m;
+  const double ate_thr = trajectory_errors(p, thr.r.estimates).ate_m;
+  std::printf(
+      "[ threads ] loops: sequential ATE %.4f m, %llu searches, %llu accepted; threaded ATE %.4f "
+      "m, %llu searches, %llu accepted, %llu requests dropped, latency mean %.1f ms max %.1f ms\n",
+      ate_seq,
+      static_cast<unsigned long long>(seq.stats.n_loop_searches),
+      static_cast<unsigned long long>(seq.stats.n_loops_accepted),
+      ate_thr,
+      static_cast<unsigned long long>(s.n_loop_searches),
+      static_cast<unsigned long long>(s.n_loops_accepted),
+      static_cast<unsigned long long>(s.n_loop_requests_dropped),
+      s.loop_latency_ms_mean,
+      s.loop_latency_ms_max);
+
+  EXPECT_EQ(thr.r.estimates.size(), expected_estimates(p, cfg));
+  EXPECT_EQ(s.n_scans, static_cast<std::uint64_t>(test::box_num_scans(p)));
+  EXPECT_GT(seq.stats.n_loop_searches, 0U);
+  EXPECT_GT(s.n_loop_searches, 0U);
+  EXPECT_EQ(seq.stats.n_loop_requests_dropped, 0U);  // sequential: nothing is handed over
+  EXPECT_EQ(s.n_backend_updates_dropped, 0U);
+  if (kWithGtsam) {
+    ASSERT_GT(seq.stats.n_loops_accepted, 0U);
+    EXPECT_GT(s.n_loops_accepted, 0U);
+    EXPECT_GT(s.loop_latency_ms_max, 0.0);
+    EXPECT_GE(s.n_map_rebuilds, 1U);  // forced by an accepted loop
+    EXPECT_LE(ate_thr, 1.05 * ate_seq + 0.01);
+  } else {
+    EXPECT_EQ(s.n_loops_accepted, 0U);  // stub optimize() fails: no loop enters the graph
+    EXPECT_LT(ate_thr, 0.10);
+  }
+}
+
+// A loop thread that stops at its first search until the replay is over. The backend never waits
+// for it: it hands the search of keyframe 1 to one slot and keyframe 2's to the other, then refuses
+// the search of every later keyframe (counted) and goes on handling them; the front-end produces a
+// pose for every scan. Once released, flush() lets both searches in flight finish and applies
+// their results before it returns. The drop count follows from the stall, not from the speed of
+// the threads.
+TEST(EstimatorThreads, StalledLoopThreadDoesNotStallFrontEndOrBackend) {
+  const BoxWorldParams p;
+  const fs::path dir = test_dir();
+  const Config cfg = threaded(box_config(p, false, true, dir, kLoopOnYaml));
+  const auto written = test::write_box_dataset(dir / "data", p);
+  ASSERT_TRUE(written.is_ok()) << written.reason();
+
+  std::mutex m;
+  std::condition_variable cv;
+  bool released = false;
+  std::atomic<std::uint64_t> n_backend_seen{0};
+  detail::CoreTestHooks hooks;
+  hooks.loop_search_without_estimate = true;  // stub build: searches without a graph estimate
+  hooks.before_backend_keyframe = [&n_backend_seen](std::uint64_t n_handled) {
+    n_backend_seen.store(n_handled + 1);
+  };
+  hooks.before_loop_search = [&](std::uint64_t /*n_searched*/) {
+    std::unique_lock<std::mutex> lock(m);
+    cv.wait(lock, [&released] { return released; });
+  };
+  const HooksScope scope(&hooks);
+  ThreadedRun thr;
+  std::uint64_t dropped_while_stalled = 0;
+  std::uint64_t keyframes_while_stalled = 0;
+  {
+    auto opened = io::DatasetReader::open(dir / "data", cfg.realtime.max_points_per_scan);
+    ASSERT_TRUE(opened.is_ok()) << opened.reason();
+    io::DatasetReader reader = std::move(opened).value();
+    Estimator est(cfg);
+    est.start();
+    // Releases the loop thread on every exit (a failed ASSERT included), before ~Estimator.
+    struct Release {
+      std::mutex& m;
+      std::condition_variable& cv;
+      bool& released;
+      ~Release() {
+        {
+          const std::lock_guard<std::mutex> lock(m);
+          released = true;
+        }
+        cv.notify_all();
+      }
+    } release{m, cv, released};
+    ScanFrame scan(cfg.realtime.max_points_per_scan);
+    io::Record rec;
+    Timestamp last{};
+    const auto collect = [&]() {
+      const Estimate e = est.latest_state();
+      if (e.state.t != Timestamp{} && e.state.t != last) {
+        thr.r.estimates.push_back(e);
+        last = e.state.t;
+      }
+    };
+    for (;;) {
+      const auto more = reader.next(rec, scan);
+      ASSERT_TRUE(more.is_ok()) << more.reason();
+      if (!more.value()) {
+        break;
+      }
+      if (rec.kind == io::RecordKind::kImu) {
+        (void)est.push_imu(rec.imu);
+      } else if (rec.kind == io::RecordKind::kOdom) {
+        (void)est.push_odom(rec.odom);
+      } else if (rec.kind == io::RecordKind::kLidar) {
+        est.run_once();
+        collect();
+        (void)est.push_scan(scan);
+      }
+      est.run_once();
+      collect();
+    }
+    // Still stalled. The backend handles every keyframe it was sent; wait until it published its
+    // counters after the last one (bounded, only so that a backend that waits fails, not hangs).
+    const std::uint64_t n_kf = est.stats().n_keyframes;
+    ASSERT_GE(n_kf, 5U);
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(120);
+    while (est.stats().n_loop_requests_dropped + 3 < n_kf &&
+           std::chrono::steady_clock::now() < deadline) {
+      std::this_thread::sleep_for(std::chrono::milliseconds(10));
+    }
+    dropped_while_stalled = est.stats().n_loop_requests_dropped;
+    keyframes_while_stalled = n_kf;
+    EXPECT_EQ(n_backend_seen.load(), n_kf);
+    EXPECT_EQ(est.stats().n_loop_searches, 0U);  // nothing came back while stalled
+    {
+      const std::lock_guard<std::mutex> lock(m);
+      released = true;
+    }
+    cv.notify_all();
+    est.flush();  // the two searches in flight finish and their results enter the backend
+    collect();
+    thr.r.stats = est.stats();
+  }
+  print_run("stalled loop thread", p, thr);
+  const Estimator::Stats& s = thr.r.stats;
+  // Keyframe 0 has no search, keyframes 1 and 2 took the two slots, every later one was refused.
+  EXPECT_EQ(dropped_while_stalled + 3, keyframes_while_stalled);
+  EXPECT_EQ(s.n_loop_requests_dropped, dropped_while_stalled);
+  EXPECT_EQ(s.n_loop_searches, 2U);
+  EXPECT_EQ(thr.r.estimates.size(), expected_estimates(p, cfg));
+  EXPECT_EQ(s.n_scans, static_cast<std::uint64_t>(test::box_num_scans(p)));
+  EXPECT_EQ(s.n_backend_updates_dropped, 0U);
+  EXPECT_LT(trajectory_errors(p, thr.r.estimates).ate_m, 0.2);
+}
+
+// start() / stop() with the loop thread: without data, an Estimator destroyed while both threads
+// run, and a run stopped in the middle (sequential for a while, then threaded again).
+TEST(EstimatorThreads, LoopThreadStartStopJoinCleanly) {
+  const BoxWorldParams p;
+  const fs::path dir = test_dir();
+  const Config cfg = threaded(box_config(p, false, true, dir, kLoopOnYaml));
+  {
+    Estimator est(cfg);
+    est.start();
+    est.start();  // already running: no second thread
+    est.stop();
+    est.stop();
+    est.start();
+    est.stop();
+    EXPECT_EQ(est.stats().n_keyframes, 0U);
+  }
+  {
+    Estimator est(cfg);
+    est.start();  // the destructor joins both threads
+  }
+  const auto written = test::write_box_dataset(dir / "data", p);
+  ASSERT_TRUE(written.is_ok()) << written.reason();
+  detail::CoreTestHooks hooks;
+  hooks.loop_search_without_estimate = true;
+  const HooksScope scope(&hooks);
+  int n_scans = 0;
+  const ReplayResult r = replay(dir / "data", cfg, [&n_scans](Estimator& est, int k) {
+    n_scans = k;
+    if (k == 1 || k == 120) {
+      est.start();
+    } else if (k == 80) {
+      est.stop();
+    }
+  });
+  EXPECT_GT(n_scans, 120);
+  EXPECT_EQ(r.estimates.size(), expected_estimates(p, cfg));
+  EXPECT_GT(r.stats.n_loop_searches, 0U);
+  EXPECT_LT(trajectory_errors(p, r.estimates).ate_m, 0.2);
 }
 
 }  // namespace

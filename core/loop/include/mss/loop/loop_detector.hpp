@@ -149,9 +149,10 @@ struct LoopResult {
 ///      covariance (MatchResult::cov, in l) moved to b with the adjoint of T_b_l, then
 ///      floored: `C >= diag(cov_floor_m^2 x3, cov_floor_rad^2 x3)` in the PSD sense.
 ///
-/// Ownership/threading: single-threaded; owned by pipeline's EstimatorCore and run at keyframe
-/// time on the estimator thread (ADR-026: no loop thread yet). Holds the ScanMatcher, the
-/// submap VoxelMap and the descriptor buffers, all reserved in the constructor.
+/// Ownership/threading: single-threaded; owned by the pipeline's keyframe backend and run at
+/// keyframe time, on the estimator thread on the sequential path or on the estimator's loop thread
+/// (ADR-033 decision 9; the caller keeps the clouds of the views alive for the call). Holds the
+/// ScanMatcher, the submap VoxelMap and the descriptor buffers, all reserved in the constructor.
 class LoopDetector {
  public:
   /// When `cfg.enabled` is false nothing is validated or reserved and detect() returns

@@ -460,6 +460,38 @@ TEST(KeyframeStore, ReusedSlotDoesNotAllocate) {
   EXPECT_EQ(allocs, 0U);
 }
 
+// ADR-033 decision 9: an evicted keyframe that a loop search leases stays where it is, unchanged,
+// while the store goes on; released, its entry is reused for a later keyframe.
+TEST(KeyframeStore, LeasedEntryOutlivesEviction) {
+  KeyframeStore store(2);
+  common::ScanFrame cloud;
+  ASSERT_NO_FATAL_FAILURE(make_cloud(cloud, 4, 1.0F));
+  ASSERT_TRUE(store.add(0, Timestamp{0}, cloud).is_ok());
+  ASSERT_TRUE(store.add(1, Timestamp{1}, cloud).is_ok());
+  const KeyframeEntry* leased = store.find(0);  // a search in flight reads keyframes 0 and 1
+  ASSERT_NE(leased, nullptr);
+  common::ScanFrame other;
+  ASSERT_NO_FATAL_FAILURE(make_cloud(other, 4, 50.0F));
+  ASSERT_TRUE(store.add(2, Timestamp{2}, other, 0).is_ok());
+  ASSERT_TRUE(store.add(3, Timestamp{3}, other, 0).is_ok());
+  EXPECT_EQ(store.n_retired(), 2U);
+  EXPECT_EQ(store.find(0), nullptr);  // evicted from the store's view
+  EXPECT_EQ(leased->id, 0U);          // but the entry is intact
+  EXPECT_EQ(leased->cloud_l.xyz()[0], 1.0F);
+  EXPECT_EQ(store.at(0).id, 2U);
+  EXPECT_EQ(store.at(1).cloud_l.xyz()[0], 50.0F);
+  store.release_retired(kNoLease);  // the search came back
+  EXPECT_EQ(store.n_retired(), 0U);
+  AllocCounter::reset();
+  const bool ok = store.add(4, Timestamp{4}, other, kNoLease).is_ok() &&
+                  store.add(5, Timestamp{5}, other, kNoLease).is_ok();
+  const std::size_t allocs = AllocCounter::count();
+  EXPECT_TRUE(ok);
+  EXPECT_EQ(allocs, 0U);
+  EXPECT_EQ(store.at(0).id, 4U);
+  EXPECT_EQ(store.at(1).id, 5U);
+}
+
 // ---------------------------------------------------------------- KeyframePolicy
 
 constexpr double kDegToRad = 3.14159265358979323846 / 180.0;

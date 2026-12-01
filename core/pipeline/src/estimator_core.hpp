@@ -154,6 +154,13 @@ struct CoreTestHooks {
   /// each keyframe message, with the number of keyframes it handled so far; it may block or
   /// sleep to model a slow backend. Never called on the sequential path.
   std::function<void(std::uint64_t)> before_backend_keyframe;
+  /// ADR-033 stress tests (loop thread only): called on the loop thread before each search,
+  /// with the number of searches it ran so far; it may block to model a slow loop thread.
+  std::function<void(std::uint64_t)> before_loop_search;
+  /// Stub-build coverage of the loop search (ThreadSanitizer job, no GTSAM): a keyframe whose
+  /// optimize() failed is still searched, every keyframe without a graph estimate viewed at its
+  /// front-end pose x0. No effect when every optimize() succeeds.
+  bool loop_search_without_estimate = false;
 };
 
 /// Process-wide hooks read by every EstimatorCore constructor (nullptr: none, the default).
@@ -218,6 +225,11 @@ struct CoreCounters {
   std::uint64_t n_backend_prunes_dropped = 0;
   std::uint64_t n_backend_updates_dropped = 0;
   std::uint64_t n_backend_corrections = 0;
+  /// ADR-033 loop thread (see Estimator::Stats).
+  std::uint64_t n_loop_requests_dropped = 0;
+  std::uint64_t n_loop_latency_samples = 0;
+  double loop_latency_ms_sum = 0.0;
+  double loop_latency_ms_max = 0.0;
 };
 
 /// ADR-033 backend thread: compile-time capacities (no allocation after start-up).
@@ -247,8 +259,9 @@ struct BackendMsg {
 /// the backend thread (ADR-033). Ownership: the queues have one producer and one consumer each
 /// (SpscQueue); a cloud slot belongs to the front-end while `cloud_busy` is false and to the
 /// backend from the push of its keyframe until the backend clears the flag. `backend_mutex` is
-/// held by the backend thread while it handles one message and by the read queries
-/// (visit_map, graph_snapshot); the front-end pipeline never takes it. `counters_mutex` guards the
+/// held by the backend thread while it handles one message, by the read queries
+/// (visit_map, graph_snapshot) and by the loop thread for one graph marginal (ADR-033 decision 9,
+/// graph_covariance_gate); the front-end pipeline never takes it. `counters_mutex` guards the
 /// counters the backend publishes after each message (held for one copy).
 struct BackendChannel {
   explicit BackendChannel(std::size_t max_points) {
@@ -341,10 +354,24 @@ class EstimatorCore {
   /// path. Throws nothing.
   [[nodiscard]] bool can_thread() const { return chan_ != nullptr; }
   [[nodiscard]] bool backend_threaded() const { return async_; }
-  void start_backend();
+  /// `with_loop_thread`: a thread runs run_loop() (started before, see below); the backend then
+  /// hands its loop searches to it (KeyframeBackend::set_loop_channel).
+  void start_backend(bool with_loop_thread = false);
   void run_backend();
   void request_backend_stop();
   void finish_backend();
+
+  /// ADR-033 decision 9, the loop thread, driven by Estimator like the backend thread:
+  /// wants_loop_thread() with deterministic: false and loop_closure.enabled. Order: start_loop()
+  /// then the thread running run_loop(), then start_backend(true) and the backend thread. At
+  /// stop: the backend thread returns once every search it handed over came back and was
+  /// applied; then request_loop_stop(), join, finish_backend(). run_loop() runs the searches in
+  /// order and returns once request_loop_stop() was called and its queue is empty. Throws
+  /// nothing.
+  [[nodiscard]] bool wants_loop_thread() const { return loop_chan_ != nullptr; }
+  void start_loop();
+  void run_loop();
+  void request_loop_stop();
 
  private:
   // ADR-033 front-end side. A keyframe needs a free slot in the queue and a free cloud slot
@@ -362,6 +389,9 @@ class EstimatorCore {
   void apply_update(const BackendUpdate& u);
   // Backend thread: handles one message and publishes the counters.
   void handle_backend_msg(BackendMsg& m);
+  // Backend thread, at stop with its queue empty: waits for the loop searches in flight and
+  // applies them (KeyframeBackend::finish_loop_searches); the loop thread is still running.
+  void finish_loop_searches();
   void notify_backend();
   // The buffer the next keyframe cloud goes to: kf_cloud_, or the chosen cloud slot (threaded).
   common::ScanFrame& keyframe_cloud_out();
@@ -470,6 +500,11 @@ class EstimatorCore {
   // start_backend() and finish_backend(). Front-end thread only below.
   std::unique_ptr<BackendChannel> chan_;
   bool async_ = false;
+  // ADR-033 decision 9: exists with chan_ when loop_closure.enabled. The backend thread and the
+  // loop thread share it (LoopChannel); loop_async_ (front-end thread) between start_backend(true)
+  // and finish_backend().
+  std::unique_ptr<LoopChannel> loop_chan_;
+  bool loop_async_ = false;
   std::size_t cloud_slot_ = 0;    // chosen by backend_can_take_keyframe()
   common::KeyId next_kf_id_ = 0;  // KeyIds are dense from 0 (KeyframeBackend)
   // x0 (pose, velocity) of keyframes pending_first_kf_ .. next_kf_id_-1 (ring by id), kept in the
