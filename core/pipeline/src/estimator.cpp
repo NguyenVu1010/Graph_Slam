@@ -64,18 +64,29 @@ struct Estimator::Impl {
   Impl(Impl&&) = delete;
   Impl& operator=(Impl&&) = delete;
 
-  // Joins the backend thread after it handled every queued message, then applies its last
+  // Joins the backend thread after it handled every queued message and (ADR-033 decision 9)
+  // applied every loop search in flight, then the loop thread, then applies the backend's last
   // updates on this thread. No-op without a running thread.
   void stop_backend() {
     if (!backend_thread.joinable()) {
+      stop_loop();
       return;
     }
     core->request_backend_stop();
     backend_thread.join();
+    stop_loop();
     core->finish_backend();
     if (core->has_estimate()) {
       latest = core->latest();
     }
+  }
+
+  void stop_loop() {
+    if (!loop_thread.joinable()) {
+      return;
+    }
+    core->request_loop_stop();
+    loop_thread.join();
   }
 
   explicit Impl(const Config& c)
@@ -164,8 +175,10 @@ struct Estimator::Impl {
 
   common::Estimate latest;
   Stats stats;
-  // ADR-033: the only thread the estimator creates (start() / stop()).
+  // ADR-033: the only threads the estimator creates (start() / stop()): the backend and, with
+  // loop_closure.enabled, the loop thread (decision 9).
   std::thread backend_thread;
+  std::thread loop_thread;
 
   // Ring of the most recent push_scan() wall times in microseconds.
   std::array<double, kLatencySamples> latency_us{};
@@ -349,18 +362,33 @@ void Estimator::start() {
   if (s.backend_thread.joinable()) {
     return;
   }
-  s.core->start_backend();
+  detail::EstimatorCore* core = s.core.get();
+  // ADR-033 decision 9: the loop thread first (it waits for searches), then the backend that
+  // hands them over. Without it the backend searches itself.
+  if (core->wants_loop_thread()) {
+    core->start_loop();
+    try {
+      s.loop_thread = std::thread([core] { core->run_loop(); });
+    } catch (const std::system_error& e) {
+      common::log_error(std::string("Estimator::start: cannot create the loop thread, the "
+                                    "backend searches for loops itself: ") +
+                        e.what());
+    }
+  }
+  core->start_backend(s.loop_thread.joinable());
   try {
-    detail::EstimatorCore* core = s.core.get();
     s.backend_thread = std::thread([core] { core->run_backend(); });
   } catch (const std::system_error& e) {
-    s.core->finish_backend();  // nothing was sent yet: back to the sequential path
+    core->finish_backend();  // nothing was sent yet: back to the sequential path
+    s.stop_loop();
     common::log_error(std::string("Estimator::start: cannot create the backend thread, "
                                   "running sequentially: ") +
                       e.what());
     return;
   }
-  common::log_info("Estimator::start: backend thread started (ADR-033)");
+  common::log_info(s.loop_thread.joinable()
+                       ? "Estimator::start: backend and loop threads started (ADR-033)"
+                       : "Estimator::start: backend thread started (ADR-033)");
 }
 
 void Estimator::stop() {
@@ -410,6 +438,12 @@ Estimator::Stats Estimator::stats() const {
   out.n_backend_prunes_dropped = c.n_backend_prunes_dropped;
   out.n_backend_updates_dropped = c.n_backend_updates_dropped;
   out.n_backend_corrections = c.n_backend_corrections;
+  out.n_loop_requests_dropped = c.n_loop_requests_dropped;
+  out.loop_latency_ms_mean =
+      c.n_loop_latency_samples > 0
+          ? c.loop_latency_ms_sum / static_cast<double>(c.n_loop_latency_samples)
+          : 0.0;
+  out.loop_latency_ms_max = c.loop_latency_ms_max;
   const detail::MapRef snap = s.core->voxel_map();  // held while the counters are read
   const map::VoxelMap& m = snap->map;
   out.n_map_points = m.num_points();

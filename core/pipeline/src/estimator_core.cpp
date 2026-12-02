@@ -85,6 +85,9 @@ EstimatorCore::EstimatorCore(const Config& cfg)
   hooks_ = g_test_hooks;
   if (!cfg_.deterministic) {  // ADR-033: the backend thread may be started
     chan_ = std::make_unique<BackendChannel>(cfg.realtime.max_points_per_scan);
+    if (cfg_.loop_closure.enabled) {  // ADR-033 decision 9: and the loop thread
+      loop_chan_ = std::make_unique<LoopChannel>(static_cast<std::size_t>(cfg.map.max_keyframes));
+    }
   }
 }
 
@@ -682,16 +685,84 @@ common::Mat3 nearest_rotation(const common::Mat3& M) {
 }
 }  // namespace
 
-void EstimatorCore::start_backend() {
+// The graph's relative marginal for the loop thread's correction gate (graph_covariance_gate):
+// read under BackendChannel::backend_mutex, which the backend thread holds while it changes the
+// graph. Keeps the reason of the last failure for the backend's log (LoopSlot::rel_error).
+class LockedRelativeCovariance final : public loop::RelativeCovarianceSource {
+ public:
+  LockedRelativeCovariance(const KeyframeBackend& backend, std::mutex& m)
+      : backend_(backend), m_(m) {}
+  common::Result<common::PoseCovariance> relative_cov(common::KeyId i,
+                                                      common::KeyId j) const override {
+    const std::lock_guard<std::mutex> lock(m_);
+    common::Result<common::PoseCovariance> r = backend_.relative_pose_cov(i, j);
+    if (!r.is_ok()) {
+      last_error_ = r.reason();
+    }
+    return r;
+  }
+  const std::string& last_error() const { return last_error_; }
+
+ private:
+  const KeyframeBackend& backend_;
+  std::mutex& m_;
+  mutable std::string last_error_;
+};
+
+void EstimatorCore::start_backend(bool with_loop_thread) {
   if (chan_ == nullptr || async_) {
     return;
   }
   chan_->stop.store(false);
   chan_->counters = backend_.counters();  // no thread yet
   backend_.set_defer_publish(true);
+  loop_async_ = with_loop_thread && loop_chan_ != nullptr;
+  backend_.set_loop_channel(loop_async_ ? loop_chan_.get() : nullptr);
   pending_first_kf_ = next_kf_id_;
   has_held_update_ = false;
   async_ = true;
+}
+
+void EstimatorCore::start_loop() {
+  if (loop_chan_ != nullptr) {
+    loop_chan_->stop.store(false);
+  }
+}
+
+void EstimatorCore::request_loop_stop() {
+  if (loop_chan_ == nullptr) {
+    return;
+  }
+  loop_chan_->stop.store(true);
+  loop_chan_->wake.notify_one();
+}
+
+void EstimatorCore::run_loop() {
+  LoopChannel& c = *loop_chan_;
+  const LockedRelativeCovariance rel(backend_, chan_->backend_mutex);
+  for (;;) {
+    std::size_t k = 0;
+    if (c.requests.pop(k)) {
+      if (hooks_ != nullptr && hooks_->before_loop_search) {
+        hooks_->before_loop_search(c.n_searched);  // test-only slow loop thread
+      }
+      LoopSlot& s = c.slots[k];
+      backend_.run_loop_search(s, &rel);
+      s.rel_error = rel.last_error();
+      ++c.n_searched;
+      (void)c.results.push(k);  // cannot fail: one entry per slot
+      notify_backend();
+      continue;
+    }
+    if (c.stop.load()) {
+      if (c.requests.empty()) {
+        return;
+      }
+      continue;
+    }
+    std::unique_lock<std::mutex> lock(c.wake_mutex);
+    c.wake.wait_for(lock, kBackendIdleWait, [&c] { return !c.requests.empty() || c.stop.load(); });
+  }
 }
 
 void EstimatorCore::notify_backend() {
@@ -715,6 +786,7 @@ void EstimatorCore::run_backend() {
     }
     if (c.stop.load()) {
       if (c.to_backend.empty()) {
+        finish_loop_searches();
         return;  // every message sent before the stop request is handled
       }
       continue;
@@ -723,6 +795,33 @@ void EstimatorCore::run_backend() {
     c.wake.wait_for(
         lock, kBackendIdleWait, [&c] { return !c.to_backend.empty() || c.stop.load(); });
   }
+}
+
+void EstimatorCore::finish_loop_searches() {
+  if (!loop_async_) {
+    return;
+  }
+  BackendChannel& c = *chan_;
+  const LoopChannel& lc = *loop_chan_;
+  // ADR-033 decision 9: the searches in flight finish and enter the graph before the outputs.
+  // Only the backend frees a slot, so the count it reads stays until it applies the results.
+  const std::size_t n = backend_.loop_searches_in_flight();
+  while (lc.results.size() < n) {
+    std::unique_lock<std::mutex> lock(c.wake_mutex);
+    c.wake.wait_for(lock, kBackendIdleWait, [&lc, n] { return lc.results.size() >= n; });
+  }
+  bool update_dropped = false;
+  {
+    const std::lock_guard<std::mutex> lock(c.backend_mutex);
+    BackendUpdate u;
+    if (backend_.finish_loop_searches(u)) {
+      update_dropped = !c.to_frontend.push(u);
+    }
+    backend_.publish_deferred_map();  // nothing when no loop changed the map
+  }
+  const std::lock_guard<std::mutex> lock(c.counters_mutex);
+  c.counters = backend_.counters();
+  c.n_updates_dropped += update_dropped ? 1U : 0U;
 }
 
 void EstimatorCore::handle_backend_msg(BackendMsg& m) {
@@ -837,16 +936,20 @@ void EstimatorCore::apply_backend_updates(std::uint64_t epoch) {
 }
 
 void EstimatorCore::apply_update(const BackendUpdate& u) {
-  if (u.id < pending_first_kf_ || u.id >= next_kf_id_) {
-    return;  // not pending (forgotten, or before start_backend())
+  if (!u.loop_only) {
+    if (u.id < pending_first_kf_ || u.id >= next_kf_id_) {
+      return;  // not pending (forgotten, or before start_backend())
+    }
+    // Updates arrive in keyframe order; pending keyframes before u.id lost theirs (queue full).
+    pending_first_kf_ = u.id + 1;
   }
-  // Updates arrive in keyframe order; pending keyframes before u.id lost theirs (queue full).
-  pending_first_kf_ = u.id + 1;
   if (!u.optimised || (hooks_ != nullptr && hooks_->frontend_keeps_own_state)) {
     return;  // no estimate (stub build, failed optimize): the front-end keeps its state
   }
   const common::NavState& x = u.loop_added ? u.loop_opt.state : u.opt.state;
-  const common::NavState& x0 = pending_x0_[u.id % kMaxPendingKeyframes];
+  // A loop-only update (ADR-033 decision 9) moves keyframe u.id from the state the front-end
+  // took from the earlier updates (u.opt.state) to the one after the loops.
+  const common::NavState& x0 = u.loop_only ? u.opt.state : pending_x0_[u.id % kMaxPendingKeyframes];
   // T_corr maps the front-end frame at the time of the keyframe to the backend's (ADR-033 4):
   // T_w_b(opt) = T_corr * T_w_b(x0); every front-end pose since then moves with it. The front-end
   // only integrates the velocity (scan matching gives a pose), so the backend's velocity error at
@@ -882,6 +985,8 @@ void EstimatorCore::finish_backend() {
   // The thread is joined: every update it sent is queued, and its last snapshot is published.
   apply_backend_updates(std::numeric_limits<std::uint64_t>::max());
   backend_.set_defer_publish(false);
+  backend_.set_loop_channel(nullptr);  // the loop thread is joined too: sequential search again
+  loop_async_ = false;
   async_ = false;
 }
 
@@ -921,6 +1026,10 @@ CoreCounters EstimatorCore::counters() const {
   c.n_map_spacing_replaced_cleared = b.n_map_spacing_replaced_cleared;
   c.n_map_publish_skipped = b.n_map_publish_skipped;
   c.n_map_full_copies = b.n_map_full_copies;
+  c.n_loop_requests_dropped = b.n_loop_requests_dropped;
+  c.n_loop_latency_samples = b.n_loop_latency_samples;
+  c.loop_latency_ms_sum = b.loop_latency_ms_sum;
+  c.loop_latency_ms_max = b.loop_latency_ms_max;
   return c;
 }
 

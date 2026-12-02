@@ -1,5 +1,7 @@
 #include "keyframe_backend.hpp"
 
+#include <algorithm>
+#include <chrono>
 #include <cmath>
 #include <cstddef>
 #include <cstdio>
@@ -170,10 +172,16 @@ void KeyframeBackend::log_backend_failure(const std::string& reason) {
 }
 
 BackendUpdate KeyframeBackend::add_keyframe(const KeyframeMsg& msg) {
+  // Wall time, for the loop latency only (never part of an estimate).
+  const std::chrono::steady_clock::time_point t_keyframe = std::chrono::steady_clock::now();
   BackendUpdate u;
   const common::KeyId j = graph_.add_keyframe(msg.t, msg.x0);
   u.id = j;
   n_known_keyframes_ = static_cast<std::size_t>(j) + 1;
+  if (hooks_ != nullptr && hooks_->loop_search_without_estimate) {  // test-only seam
+    test_x0_.resize(n_known_keyframes_);
+    test_x0_[j] = msg.x0.T_w_b;
+  }
   // ADR-033: the snapshot that holds this keyframe counts it (the front-end applies the
   // keyframe's update once it holds that snapshot).
   map_.set_keyframe_epoch(n_known_keyframes_);
@@ -228,8 +236,13 @@ BackendUpdate KeyframeBackend::add_keyframe(const KeyframeMsg& msg) {
     log_backend_failure(opt.reason());
   }
   if (msg.cloud_l != nullptr) {
-    (void)store_.add(j, msg.t, *msg.cloud_l);
+    // ADR-033 decision 9: the keyframes a loop search in flight reads stay unchanged.
+    (void)store_.add(j, msg.t, *msg.cloud_l, loop_lease_from());
   }
+  // The state the front-end takes for keyframe j (EstimatorCore::apply_update), before a loop.
+  const bool take_backend = hooks_ == nullptr || !hooks_->frontend_keeps_own_state;  // test seam
+  last_sent_ok_ = u.optimised && take_backend;
+  last_sent_state_ = u.opt.state;
   if (msg.first) {
     if (early_out_ != nullptr) {
       // ADR-022: fixes of the IMU initialisation window are at rest at keyframe 0's pose, the
@@ -248,15 +261,21 @@ BackendUpdate KeyframeBackend::add_keyframe(const KeyframeMsg& msg) {
   }
   // The reference pose of keyframe j (ADR-022: target of backward shifts) is the state the
   // front-end continues from (EstimatorCore::add_keyframe).
-  const bool take_backend = hooks_ == nullptr || !hooks_->frontend_keeps_own_state;  // test seam
   if (early_out_ != nullptr) {
     fusion_.set_keyframe_reference(
         j, msg.t, u.optimised && take_backend ? u.opt.state.T_w_b : msg.x0.T_w_b);
   }
-  if (u.optimised && cfg_.loop_closure.enabled) {
-    u.loop_added = try_loop_closure(j, msg.t, u.loop_opt);
+  const bool search =  // test-only seam: a search without a graph estimate (stub build)
+      u.optimised || (hooks_ != nullptr && hooks_->loop_search_without_estimate);
+  if (search && cfg_.loop_closure.enabled) {
+    u.loop_added = loop_chan_ != nullptr ? loop_step_threaded(j, msg.t, t_keyframe, u.loop_opt)
+                                         : try_loop_closure(j, msg.t, t_keyframe, u.loop_opt);
+    u.loop_added = u.loop_added && u.optimised;  // a loop update needs the keyframe's estimate
     if (u.loop_added && early_out_ != nullptr && take_backend) {
       fusion_.set_keyframe_reference(j, msg.t, u.loop_opt.state.T_w_b);
+    }
+    if (u.loop_added) {
+      last_sent_state_ = u.loop_opt.state;
     }
   }
   // The cloud enters the map at the reference pose after optimize() (before the loop update);
@@ -483,47 +502,186 @@ common::PoseCovariance prior_pose_cov(const backend::BackendConfig& b) {
   return c;
 }
 
+bool KeyframeBackend::build_loop_views(common::KeyId j,
+                                       std::vector<loop::KeyframeView>& out) const {
+  // Views of the stored keyframes at the optimised poses of the backend (no cloud copied).
+  out.clear();
+  for (std::size_t i = 0; i < store_.size(); ++i) {
+    const KeyframeEntry& e = store_.at(i);
+    const common::Result<common::NavState> s = graph_.keyframe_state(e.id);
+    loop::KeyframeView v;
+    if (s.is_ok()) {
+      v.T_w_b = s.value().T_w_b;
+    } else if (e.id < test_x0_.size()) {
+      v.T_w_b = test_x0_[e.id];  // test-only seam (loop_search_without_estimate)
+    } else {
+      continue;
+    }
+    v.id = e.id;
+    v.t = e.t;
+    v.cloud_l = &e.cloud_l;
+    out.push_back(v);
+  }
+  // Stub backend, or keyframe j has no pose: nothing to search with.
+  return !out.empty() && out.back().id == j;
+}
+
+loop::LoopResult KeyframeBackend::detect_loop(common::Span<const loop::KeyframeView> views,
+                                              const loop::RelativeCovarianceSource* rel) {
+  if (hooks_ != nullptr && hooks_->loop_inject) {  // test-only seam
+    return hooks_->loop_inject(views);
+  }
+  return loop_.detect(views[views.size() - 1], views, rel);
+}
+
+void KeyframeBackend::run_loop_search(LoopSlot& slot, const loop::RelativeCovarianceSource* rel) {
+  slot.result = detect_loop(common::Span<const loop::KeyframeView>(slot.views), rel);
+}
+
 bool KeyframeBackend::try_loop_closure(common::KeyId j,
                                        common::Timestamp t,
+                                       std::chrono::steady_clock::time_point t_keyframe,
                                        common::Estimate& loop_opt) {
   if (loop_skip_ > 0) {
     --loop_skip_;
     return false;
   }
-  // Views of the stored keyframes at the optimised poses of the backend (no cloud copied).
-  loop_views_.clear();
-  for (std::size_t i = 0; i < store_.size(); ++i) {
-    const KeyframeEntry& e = store_.at(i);
-    const common::Result<common::NavState> s = graph_.keyframe_state(e.id);
-    if (!s.is_ok()) {
-      continue;
-    }
-    loop::KeyframeView v;
-    v.id = e.id;
-    v.t = e.t;
-    v.T_w_b = s.value().T_w_b;
-    v.cloud_l = &e.cloud_l;
-    loop_views_.push_back(v);
+  if (!build_loop_views(j, loop_views_)) {
+    return false;
   }
-  if (loop_views_.empty() || loop_views_.back().id != j) {
-    return false;  // stub backend, or keyframe j has no pose: nothing to search with
-  }
-  ++counters_.n_loop_searches;
   const GraphRelativeCovariance rel(graph_);
-  loop::LoopResult r;
-  if (hooks_ != nullptr && hooks_->loop_inject) {  // test-only seam
-    r = hooks_->loop_inject(common::Span<const loop::KeyframeView>(loop_views_));
-  } else {
-    r = loop_.detect(loop_views_.back(), common::Span<const loop::KeyframeView>(loop_views_), &rel);
+  const common::Span<const loop::KeyframeView> views(loop_views_);
+  const loop::LoopResult r = detect_loop(views, &rel);
+  return apply_loop_result(j, t, r, rel.last_error(), views, t_keyframe, loop_opt);
+}
+
+common::KeyId KeyframeBackend::loop_lease_from() const {
+  common::KeyId from = kNoLease;
+  for (std::size_t k = 0; k < kLoopSlots; ++k) {
+    if (loop_slot_busy_[k] && !loop_chan_->slots[k].views.empty()) {
+      from = std::min(from, loop_chan_->slots[k].views.front().id);
+    }
   }
+  return from;
+}
+
+std::size_t KeyframeBackend::loop_searches_in_flight() const {
+  std::size_t n = 0;
+  for (const bool busy : loop_slot_busy_) {
+    n += busy ? 1U : 0U;
+  }
+  return n;
+}
+
+bool KeyframeBackend::apply_returned_loops(common::Estimate& loop_opt) {
+  bool added = false;
+  std::size_t k = 0;
+  while (loop_chan_->results.pop(k)) {
+    LoopSlot& s = loop_chan_->slots[k];
+    if (s.j >= loop_results_from_) {
+      common::Estimate e;
+      if (apply_loop_result(s.j,
+                            s.t,
+                            s.result,
+                            s.rel_error,
+                            common::Span<const loop::KeyframeView>(s.views),
+                            s.t_keyframe,
+                            e)) {
+        added = true;
+        loop_opt = e;
+      }
+      if (loop_skip_ > 0) {
+        // The sequential path would not have run the searches sent since (all for keyframes
+        // before the newest one): their results are dropped.
+        loop_results_from_ = static_cast<common::KeyId>(n_known_keyframes_);
+      }
+    } else {
+      ++counters_.n_loop_searches;  // it ran, but a newer loop decision superseded it
+    }
+    loop_slot_busy_[k] = false;
+  }
+  store_.release_retired(loop_lease_from());
+  return added;
+}
+
+bool KeyframeBackend::loop_step_threaded(common::KeyId j,
+                                         common::Timestamp t,
+                                         std::chrono::steady_clock::time_point t_keyframe,
+                                         common::Estimate& loop_opt) {
+  const bool added = apply_returned_loops(loop_opt);
+  if (loop_skip_ > 0) {
+    --loop_skip_;
+    return added;
+  }
+  std::size_t k = 0;
+  while (k < kLoopSlots && loop_slot_busy_[k]) {
+    ++k;
+  }
+  if (k == kLoopSlots) {
+    ++counters_.n_loop_requests_dropped;  // refused and counted, the backend never waits
+    return added;
+  }
+  LoopSlot& s = loop_chan_->slots[k];
+  if (!build_loop_views(j, s.views)) {
+    return added;
+  }
+  s.j = j;
+  s.t = t;
+  s.t_keyframe = t_keyframe;
+  s.rel_error.clear();
+  loop_slot_busy_[k] = true;
+  (void)loop_chan_->requests.push(k);  // cannot fail: at most kLoopSlots indices in flight
+  loop_chan_->wake.notify_one();
+  return added;
+}
+
+bool KeyframeBackend::finish_loop_searches(BackendUpdate& u) {
+  common::Estimate e;
+  if (loop_chan_ == nullptr || !apply_returned_loops(e)) {
+    return false;
+  }
+  // ADR-016: the map at the graph poses after the loops (published by the caller).
+  if (map_.begin()) {
+    if (map_.lost_update()) {
+      repair_map();
+    } else {
+      maybe_rebuild_map(true);
+    }
+  }
+  if (!defer_publish_) {
+    map_.publish();
+  }
+  sync_map_counters();
+  if (!last_sent_ok_ || n_known_keyframes_ == 0) {
+    return false;  // the front-end keeps its own state
+  }
+  u = BackendUpdate{};
+  u.id = static_cast<common::KeyId>(n_known_keyframes_ - 1);
+  u.loop_only = true;
+  u.optimised = true;
+  u.opt.state = last_sent_state_;
+  u.loop_added = true;
+  u.loop_opt = e;
+  last_sent_state_ = e.state;
+  return true;
+}
+
+bool KeyframeBackend::apply_loop_result(common::KeyId j,
+                                        common::Timestamp t,
+                                        const loop::LoopResult& r,
+                                        const std::string& rel_error,
+                                        common::Span<const loop::KeyframeView> views,
+                                        std::chrono::steady_clock::time_point t_keyframe,
+                                        common::Estimate& loop_opt) {
+  cur_views_ = views;
+  ++counters_.n_loop_searches;
   if (observer() != nullptr) {
     observer()->on_loop_search(t, r);
   }
   log_loop_search(j, t, r);
   if (r.outcome == loop::LoopOutcome::kNoMarginal) {
     ++counters_.n_loops_no_marginal;
-    common::log_warn("loop closure: relative marginal failed, candidate rejected: " +
-                     rel.last_error());
+    common::log_warn("loop closure: relative marginal failed, candidate rejected: " + rel_error);
   }
   if (r.outcome == loop::LoopOutcome::kAmbiguous) {
     // Review H3 I-2: in repeated structure every search is ambiguous; pause the search.
@@ -536,7 +694,7 @@ bool KeyframeBackend::try_loop_closure(common::KeyId j,
   // ADR-028: PCM decides which verified loops are in the graph; it may also take out loops
   // committed earlier that the new one contradicts, or bring back loops it had left out.
   const auto keyframe_t = [this](common::KeyId id) {
-    for (const loop::KeyframeView& v : loop_views_) {
+    for (const loop::KeyframeView& v : cur_views_) {
       if (v.id == id) {
         return v.t;
       }
@@ -633,8 +791,13 @@ bool KeyframeBackend::try_loop_closure(common::KeyId j,
   // One line and one count per loop factor that entered the graph (review H3 m-4: with PCM a
   // loop may enter later than its detection), parsed by the E-07 evaluation: the two
   // keyframes with their times and the measured T_bi_bj (translation in b_i, yaw).
+  const std::chrono::duration<double, std::milli> latency =
+      std::chrono::steady_clock::now() - t_keyframe;  // diagnostics only (ADR-033)
   const auto log_entered = [&](const common::LoopConstraint& lc) {
     ++counters_.n_loops_accepted;
+    ++counters_.n_loop_latency_samples;
+    counters_.loop_latency_ms_sum += latency.count();
+    counters_.loop_latency_ms_max = std::max(counters_.loop_latency_ms_max, latency.count());
     const common::Pose& Z = lc.T_bi_bj;
     char buf[256];
     std::snprintf(buf,
@@ -653,7 +816,7 @@ bool KeyframeBackend::try_loop_closure(common::KeyId j,
     // How much of the correction the graph took (H6, C1-13): the loop residual against the
     // graph poses before the loop (the search's views) and after the updates.
     const auto view_pose = [this](common::KeyId id) -> std::optional<common::Pose> {
-      for (const loop::KeyframeView& v : loop_views_) {
+      for (const loop::KeyframeView& v : cur_views_) {
         if (v.id == id) {
           return v.T_w_b;
         }
@@ -715,7 +878,7 @@ ReleaseEvidence KeyframeBackend::release_evidence(const common::LoopConstraint& 
   const loop::KeyframeView* vi = nullptr;
   const loop::KeyframeView* vj = nullptr;
   const loop::KeyframeView* prev = nullptr;
-  for (const loop::KeyframeView& v : loop_views_) {
+  for (const loop::KeyframeView& v : cur_views_) {
     if (prev != nullptr && v.id > lc.i && v.id <= lc.j) {
       ev.path_m += (v.T_w_b.p - prev->T_w_b.p).norm();
     }

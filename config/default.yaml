@@ -350,7 +350,8 @@ mss_node:
 
     loop_closure:
       # ADR-026, docs/derivations/loop_closure.md. Off by default until evaluated (CONTRIBUTING.md).
-      # Runs at keyframe time on the estimator thread: radius search on the backend's
+      # Runs at keyframe time on the estimator thread (deterministic: false: the search runs on the
+      # loop thread, ADR-033): radius search on the backend's
       # optimised keyframe positions, Scan Context yaw, point-to-plane ICP against a submap of
       # the candidate, acceptance gates, then a Cauchy-wrapped relative factor (ADR-021 form).
       enabled: false

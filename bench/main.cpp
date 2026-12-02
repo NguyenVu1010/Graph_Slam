@@ -300,6 +300,10 @@ bool write_json(const fs::path& path,
                ",\n"
                "  \"n_backend_corrections\": %" PRIu64
                ",\n"
+               "  \"n_loop_requests_dropped\": %" PRIu64
+               ",\n"
+               "  \"loop_latency_ms_mean\": %.3f,\n"
+               "  \"loop_latency_ms_max\": %.3f,\n"
                "  \"push_scan_us_p50\": %.3f,\n"
                "  \"push_scan_us_p95\": %.3f,\n"
                "  \"scan_process_ms_p50\": %.6f,\n"
@@ -373,6 +377,9 @@ bool write_json(const fs::path& path,
                st.n_backend_prunes_dropped,
                st.n_backend_updates_dropped,
                st.n_backend_corrections,
+               st.n_loop_requests_dropped,
+               st.loop_latency_ms_mean,
+               st.loop_latency_ms_max,
                st.push_scan_us_p50,
                st.push_scan_us_p95,
                lat.p50_ms,

@@ -1,9 +1,13 @@
 #pragma once
 
 #include <array>
+#include <atomic>
+#include <chrono>
+#include <condition_variable>
 #include <cstddef>
 #include <cstdint>
 #include <memory>
+#include <mutex>
 #include <string>
 #include <utility>
 #include <vector>
@@ -20,6 +24,7 @@
 #include "mss/pipeline/config.hpp"
 #include "mss/pipeline/graph_snapshot.hpp"
 #include "mss/pipeline/map_export.hpp"
+#include "mss/pipeline/spsc_queue.hpp"
 
 #include "gnss_fusion.hpp"
 #include "keyframe_policy.hpp"
@@ -115,6 +120,10 @@ struct GnssFixMsg {
 /// What the backend returns for one keyframe (ADR-033): the id the graph gave it, the estimate
 /// after its optimize() and, when an accepted loop changed the graph (ADR-026), the estimate
 /// after the loop updates. The front-end applies them in that order.
+/// `loop_only` (ADR-033 decision 9, only when the backend thread stops): no new keyframe; the
+/// loop searches still in flight changed the graph after the last keyframe `id` was handled.
+/// `opt.state` is then the state of keyframe `id` the front-end took from the earlier updates,
+/// `loop_opt` its state after the loops, and the front-end applies T_corr between the two.
 struct BackendUpdate {
   EIGEN_MAKE_ALIGNED_OPERATOR_NEW
   common::KeyId id = 0;
@@ -122,6 +131,48 @@ struct BackendUpdate {
   common::Estimate opt;
   bool loop_added = false;  ///< an accepted loop changed the graph: `loop_opt` is set
   common::Estimate loop_opt;
+  bool loop_only = false;
+};
+
+/// ADR-033 loop thread: loop searches in flight at once (compile-time, no allocation after
+/// start-up). One runs while the next waits; a keyframe that finds both taken sends none
+/// (BackendCounters::n_loop_requests_dropped).
+constexpr std::size_t kLoopSlots = 2;
+
+/// One loop search handed to the loop thread (ADR-033 decision 9): the views of the stored
+/// keyframes at the graph poses after keyframe `j` was optimised (store order, the query last;
+/// the clouds point into the KeyframeStore, leased while the search is in flight) and, once the
+/// loop thread ran it, the result. Ownership moves with the slot index: the backend owns a free
+/// slot and fills it; the loop thread owns it from the push of its index on LoopChannel::requests
+/// until it pushes the index on LoopChannel::results (the queues' release/acquire order the
+/// hand-over); then the backend again, which applies the result and frees the slot.
+struct LoopSlot {
+  EIGEN_MAKE_ALIGNED_OPERATOR_NEW
+  std::vector<loop::KeyframeView> views;  // reserved map.max_keyframes
+  common::KeyId j = 0;
+  common::Timestamp t{};
+  std::chrono::steady_clock::time_point t_keyframe;  // wall time the backend got keyframe j
+  loop::LoopResult result;
+  std::string rel_error;  // graph_covariance_gate: why the last marginal failed (kNoMarginal)
+};
+
+/// The state shared between the backend thread and the loop thread (ADR-033 decision 9). Each
+/// queue has one producer and one consumer; `results` never fills (one entry per slot). The loop
+/// thread waits on `wake` (notified by the backend after each request, timed wait as a fallback).
+struct LoopChannel {
+  EIGEN_MAKE_ALIGNED_OPERATOR_NEW
+  explicit LoopChannel(std::size_t max_keyframes) {
+    for (LoopSlot& s : slots) {
+      s.views.reserve(max_keyframes);
+    }
+  }
+  std::array<LoopSlot, kLoopSlots> slots;
+  SpscQueue<std::size_t, kLoopSlots> requests;  // backend -> loop thread
+  SpscQueue<std::size_t, kLoopSlots> results;   // loop thread -> backend
+  std::mutex wake_mutex;
+  std::condition_variable wake;
+  std::atomic<bool> stop{false};
+  std::uint64_t n_searched = 0;  // loop thread only: searches run (test hook argument)
 };
 
 /// Counters of KeyframeBackend, all since construction (merged into CoreCounters).
@@ -152,6 +203,13 @@ struct BackendCounters {
   std::uint64_t n_map_spacing_replaced_cleared = 0;
   std::uint64_t n_map_publish_skipped = 0;  ///< MapPublisher: no free buffer, update dropped
   std::uint64_t n_map_full_copies = 0;      ///< MapPublisher: buffer copied instead of replayed
+  // ADR-033 loop thread: keyframes whose search was not sent (every loop slot in flight); and the
+  // wall time from a keyframe reaching the backend to a loop of its search entering the graph
+  // (sequential path too, where the search runs inside that keyframe's add_keyframe).
+  std::uint64_t n_loop_requests_dropped = 0;
+  std::uint64_t n_loop_latency_samples = 0;
+  double loop_latency_ms_sum = 0.0;
+  double loop_latency_ms_max = 0.0;
 };
 
 /// Pose covariance of the keyframe-0 prior ([rho, phi], backend.prior_*_sigma): the covariance of
@@ -167,7 +225,9 @@ common::PoseCovariance prior_pose_cov(const backend::BackendConfig& b);
 /// BackendUpdate and the map snapshot out, and the read queries below. Internal to the pipeline.
 /// One thread at a time: the estimator thread on the sequential path, the backend thread while it
 /// runs (ADR-033; visit_map() and graph_snapshot() then under BackendChannel::backend_mutex).
-/// acquire_map() from any thread.
+/// acquire_map() from any thread. With a LoopChannel (decision 9) the loop thread calls only
+/// run_loop_search() (the loop detector and the slot it holds) and relative_pose_cov() (under
+/// backend_mutex).
 class KeyframeBackend {
  public:
   /// Builds the graph, store and loop modules from the validated `cfg`. `hooks` (nullptr in
@@ -178,7 +238,8 @@ class KeyframeBackend {
   KeyframeBackend& operator=(const KeyframeBackend&) = delete;
 
   /// Adds the keyframe and its factors, optimises, runs the ADR-020 gravity check, stores the
-  /// cloud and (loop_closure.enabled, optimised, keyframe j > 0) runs the loop search.
+  /// cloud and (loop_closure.enabled, optimised, keyframe j > 0) runs the loop search (with a
+  /// LoopChannel: applies the returned searches, then hands this one to the loop thread).
   /// With gnss.enabled and j > 0 it first collects the keyframe's GNSS factors (ADR-022
   /// pre-alignment fixes, then the queued ones) at the front-end pose msg.x0.T_w_b. Afterwards it
   /// gives GnssFusion the keyframe's reference pose (ADR-022): the state the front-end continues
@@ -207,6 +268,31 @@ class KeyframeBackend {
   /// on_fix_accepted. No allocation.
   void on_gnss_fix(const GnssFixMsg& msg);
 
+  /// ADR-033 decision 9, called while no backend thread runs: with a channel, add_keyframe()
+  /// no longer searches for loops itself. It first applies the results the loop thread returned
+  /// (PCM, loop factor, optimize, as the sequential search does after detect()), then hands the
+  /// search of the new keyframe to the loop thread in a free LoopSlot (none free: counted in
+  /// n_loop_requests_dropped). nullptr: the sequential search (the default).
+  void set_loop_channel(LoopChannel* chan) { loop_chan_ = chan; }
+  /// Loop searches handed to the loop thread whose result was not applied yet.
+  [[nodiscard]] std::size_t loop_searches_in_flight() const;
+  /// ADR-033 backend thread, at stop once every search in flight has returned
+  /// (LoopChannel::results holds loop_searches_in_flight() entries): applies them. When a loop
+  /// changed the graph it rebuilds the map (published by publish_deferred_map() under
+  /// set_defer_publish) and, when the front-end took the backend state of the last keyframe,
+  /// returns true with the `loop_only` update for the front-end in `u`.
+  bool finish_loop_searches(BackendUpdate& u);
+  /// The loop thread's work (ADR-033 decision 9), the only KeyframeBackend method it calls:
+  /// LoopDetector::detect (or the test hook) of the query slot.views.back() against slot.views,
+  /// with the correction gate from `rel` (loop_closure.graph_covariance_gate), into slot.result.
+  /// Touches only the loop detector and the slot.
+  void run_loop_search(LoopSlot& slot, const loop::RelativeCovarianceSource* rel);
+  /// The graph's relative marginal of keyframes i and j (backend::Graph::relative_pose_cov).
+  [[nodiscard]] common::Result<common::PoseCovariance> relative_pose_cov(common::KeyId i,
+                                                                         common::KeyId j) const {
+    return graph_.relative_pose_cov(i, j);
+  }
+
   /// Optimised state of keyframe `k` (backend::Graph::keyframe_state).
   [[nodiscard]] common::Result<common::NavState> keyframe_state(common::KeyId k) const {
     return graph_.keyframe_state(k);
@@ -232,7 +318,35 @@ class KeyframeBackend {
   // ADR-026: loop search for keyframe j (at t, already optimised and in the store). On an
   // accepted loop: loop factor, optimize() (+ loop_closure.isam_extra_updates), the estimate in
   // `loop_opt`; returns true.
-  bool try_loop_closure(common::KeyId j, common::Timestamp t, common::Estimate& loop_opt);
+  bool try_loop_closure(common::KeyId j,
+                        common::Timestamp t,
+                        std::chrono::steady_clock::time_point t_keyframe,
+                        common::Estimate& loop_opt);
+  // Views of the stored keyframes at the graph poses into `out` (cleared); false when the last
+  // one is not keyframe j (nothing to search with).
+  bool build_loop_views(common::KeyId j, std::vector<loop::KeyframeView>& out) const;
+  // LoopDetector::detect, or the loop_inject test hook, of views.back() against `views`.
+  loop::LoopResult detect_loop(common::Span<const loop::KeyframeView> views,
+                               const loop::RelativeCovarianceSource* rel);
+  // Everything after detect() for the search of keyframe j at t over `views`: observer, log,
+  // counters, PCM, loop factor, optimize (try_loop_closure's second half). `rel_error`: why
+  // the last marginal failed. Returns true with `loop_opt` when the graph changed.
+  bool apply_loop_result(common::KeyId j,
+                         common::Timestamp t,
+                         const loop::LoopResult& r,
+                         const std::string& rel_error,
+                         common::Span<const loop::KeyframeView> views,
+                         std::chrono::steady_clock::time_point t_keyframe,
+                         common::Estimate& loop_opt);
+  // ADR-033 decision 9 at keyframe j: applies the returned results, then sends j's search.
+  bool loop_step_threaded(common::KeyId j,
+                          common::Timestamp t,
+                          std::chrono::steady_clock::time_point t_keyframe,
+                          common::Estimate& loop_opt);
+  // Applies the results the loop thread returned so far, in order, and frees their slots.
+  bool apply_returned_loops(common::Estimate& loop_opt);
+  // The oldest keyframe id a search in flight may read (kNoLease when none).
+  [[nodiscard]] common::KeyId loop_lease_from() const;
   common::Result<common::Estimate> drop_pending_loops_for_test();
   // ADR-030 (with PCM): adds the loops of graph_loops_ not yet in the graph and re-adds those
   // whose kernel state changed (loop_closure.kernel_release: no kernel when a partner loop is
@@ -276,6 +390,21 @@ class KeyframeBackend {
   loop::LoopDetector loop_;
   loop::LoopSelector selector_;  // ADR-028: PCM over the verified loops (pcm_enabled)
   std::vector<loop::KeyframeView> loop_views_;  // reserved map.max_keyframes when enabled
+  // The views of the search whose result apply_loop_result() handles (loop_views_, or a slot's).
+  common::Span<const loop::KeyframeView> cur_views_;
+  // ADR-033 decision 9 (set_loop_channel): the loop thread's channel, which slots it holds, and
+  // the first query id whose result still counts (results of searches sent before an accepted or
+  // ambiguous loop set loop_skip_ are dropped, as the sequential path would not have run them).
+  LoopChannel* loop_chan_ = nullptr;
+  std::array<bool, kLoopSlots> loop_slot_busy_{};
+  common::KeyId loop_results_from_ = 0;
+  // The state of the newest keyframe the front-end takes from the updates sent so far (ADR-033 4);
+  // `last_sent_ok_` false when it keeps its own (optimize() failed, or the test seam).
+  common::NavState last_sent_state_;
+  bool last_sent_ok_ = false;
+  // Test-only (CoreTestHooks::loop_search_without_estimate): the front-end pose x0 of every
+  // keyframe by id, the loop view pose of a keyframe the graph has no estimate for.
+  std::vector<common::Pose> test_x0_;
   // ADR-030: the loop factors PCM put in the graph (selected, or frozen when they left PCM) and
   // whether each one is in the graph without the kernel. Owner: this class, estimator thread.
   struct PcmLoop {
