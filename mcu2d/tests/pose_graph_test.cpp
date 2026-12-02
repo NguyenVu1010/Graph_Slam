@@ -271,6 +271,48 @@ TEST(PoseGraphSolve, SteppedSolveIsBitIdenticalToTheBatchSolve) {
   }
 }
 
+TEST(PoseGraphSolve, AdvanceInSmallSlicesIsBitIdenticalAndBoundsEachSlice) {
+  // Slices far smaller than one LM iteration: the factorisation is spread over many of them.
+  Built a = make_ring(40, 0.03, 0.005, 0.01, 6);
+  Built b = make_ring(40, 0.03, 0.005, 0.01, 6);
+  const SolveReport ra = a.g->solve();
+  ASSERT_EQ(b.g->begin_solve(), SolveStatus::kRunning);
+  constexpr std::int64_t kSlice = 200;
+  int slices = 0;
+  std::int64_t total = 0;
+  std::int64_t worst = 0;
+  SolveStatus s = SolveStatus::kRunning;
+  while (s == SolveStatus::kRunning) {
+    WorkMeter m(SliceBudget::units(kSlice));
+    s = b.g->advance(m);
+    ++slices;
+    total += m.used();
+    worst = std::max(worst, m.used());
+  }
+  const SolveReport& rb = b.g->report();
+  std::printf(
+      "[ lm slices ] %d iterations in %d slices of %lld units: %lld units, %lld per "
+      "iteration, largest slice %lld\n",
+      rb.iterations,
+      slices,
+      static_cast<long long>(kSlice),
+      static_cast<long long>(total),
+      static_cast<long long>(total / std::max(rb.iterations, 1)),
+      static_cast<long long>(worst));
+  EXPECT_EQ(rb.status, ra.status);
+  EXPECT_EQ(rb.iterations, ra.iterations);
+  EXPECT_EQ(rb.initial_cost, ra.initial_cost);
+  EXPECT_EQ(rb.final_cost, ra.final_cost);
+  for (int k = 0; k < 40; ++k) {
+    EXPECT_EQ(a.g->node(k).x, b.g->node(k).x);
+    EXPECT_EQ(a.g->node(k).y, b.g->node(k).y);
+    EXPECT_EQ(a.g->node(k).yaw, b.g->node(k).yaw);
+  }
+  // Overrun of one chunk at most: here an edge assembled (48) or a row (<= 3 x 40 + 1).
+  EXPECT_LE(worst, kSlice + 3 * 40 + 1);
+  EXPECT_GT(slices, 3 * rb.iterations);
+}
+
 TEST(PoseGraphSolve, CauchyKernelBoundsAFalseLoopAndItsChi2StandsOut) {
   // Noisy ring with correct loops, plus one false loop that claims node 30 sits 1.5 m from
   // where it is. Worst node error against the same graph without the false loop.

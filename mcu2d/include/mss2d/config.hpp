@@ -37,6 +37,11 @@ constexpr int kLoopGridDownsample = 2;
 constexpr int kLoopGridSide = kMaxGridSide / kLoopGridDownsample;
 constexpr int kLoopGridBytes = (kLoopGridSide * kLoopGridSide + 7) / 8;
 constexpr int kMaxLoopCandidates = 4;  ///< old nodes verified per new node, at most
+/// Scan points a loop verification uses (loop.max_query_points), at most.
+constexpr int kMaxLoopQueryPoints = 512;
+/// Finished submaps the backend holds, the one in progress included (docs/backend.md
+/// section 7); a submap that finishes while it is full is refused and counted.
+constexpr int kBackendQueueSize = 4;
 
 /// Occupancy submap and its distance field.
 struct GridConfig {
@@ -152,7 +157,7 @@ struct LoopConfig {
   float min_window_rad = 0.05F;    ///< rad, > 0
   float max_window_rad = 0.35F;    ///< rad, in [min_window_rad, pi/2]
   float angle_step_rad = 0.0175F;  ///< rad (1 deg), in (0, 0.1]
-  int max_query_points = 360;      ///< scan points used (even stride), in [16, kMaxScanPoints]
+  int max_query_points = 360;      ///< scan points used (even stride), in [16, kMaxLoopQueryPoints]
   int refine_iterations = 10;      ///< Gauss-Newton on the smoothed map, in [1, 50]
   /// Accept: mean smoothed occupancy at the scan points >= min_score, in (0, 1), and the
   /// smallest / largest eigenvalue of the translation Hessian >= min_eig_ratio, in [0, 1).

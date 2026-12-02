@@ -3,13 +3,15 @@
 // (TUM text, readable by eval/); nothing is written otherwise.
 //
 //   mss2d_frontend_eval [--out DIR] [--no-deskew] [--no-wheel] [--corridor | --revisit]
-//                       [--graph] [--seed N] [--eig THRESHOLD]
+//                       [--graph [--slice UNITS]] [--seed N] [--eig THRESHOLD]
 //
 // --corridor runs the straight drive in the featureless corridor instead of the loop,
 // --revisit the lap with drift that comes back to its start; --eig overrides
 // matcher.degeneracy_eig_threshold. --graph also runs the pose-graph backend (a second run):
 // it prints the optimised trajectory's ATE and RPE, loop and solve statistics and costs, and
-// with --out also writes DIR/optimized.tum.
+// with --out also writes DIR/optimized.tum. --slice runs that backend as in the superloop:
+// one Backend::run_slice() of UNITS work units after each scan (docs/backend.md section 7),
+// and prints the slice cost, the queue and the correction latency.
 
 #include <algorithm>
 #include <chrono>
@@ -67,6 +69,46 @@ void report_graph(const mss2d::sim::RunResult& g) {
       bs.n_solves);
   print_metrics("optimized", sim::evaluate(g.optimized, g.truth, kRpeDeltaScans));
   print_metrics("online   ", sim::evaluate(sim::poses_of(g.est), g.truth, kRpeDeltaScans));
+  if (!g.slice_units.empty()) {
+    std::vector<double> busy_us;  // slices that did work
+    std::int64_t max_units = 0;
+    for (std::size_t k = 0; k < g.slice_units.size(); ++k) {
+      if (g.slice_units[k] > 0) {
+        busy_us.push_back(g.slice_us[k]);
+      }
+      max_units = std::max(max_units, g.slice_units[k]);
+    }
+    std::printf(
+        "slices: %zu busy of %zu scans (+%d after the last)  units max %lld  total %lld  "
+        "us median %.1f  p95 %.1f  max %.1f  (%.2f ns/unit)\n",
+        busy_us.size(),
+        g.slice_units.size(),
+        g.drain_slices,
+        static_cast<long long>(max_units),
+        static_cast<long long>(bs.work_units),
+        percentile(busy_us, 0.5),
+        percentile(busy_us, 0.95),
+        percentile(busy_us, 1.0),
+        1e3 * percentile(busy_us, 1.0) / static_cast<double>(std::max<std::int64_t>(max_units, 1)));
+    std::printf(
+        "intake us median %.1f  max %.1f; backend units in front-end time %lld; queue max %u  "
+        "refused %u; corrections %u, latency mean %.1f  max %u scans\n",
+        percentile(g.intake_us, 0.5),
+        percentile(g.intake_us, 1.0),
+        static_cast<long long>(g.units_outside_slices),
+        bs.max_queue_depth,
+        bs.n_refused_queue,
+        bs.n_corrections,
+        bs.n_corrections > 0 ? static_cast<double>(bs.sum_correction_latency_scans) /
+                                   static_cast<double>(bs.n_corrections)
+                             : 0.0,
+        bs.max_correction_latency_scans);
+    std::printf("sizeof Backend %zu  PoseGraph %zu  LoopMatcher %zu\n",
+                sizeof(Backend),
+                sizeof(PoseGraph),
+                sizeof(LoopMatcher));
+    return;  // the per-node costs below are for the run-to-completion backend
+  }
   std::printf(
       "backend per node: verify median %.3f ms  max %.3f ms; with a solve median %.3f ms  "
       "max %.3f ms (%zu solves)\n",
@@ -123,6 +165,7 @@ int main(int argc, char** argv) {
   bool corridor = false;
   bool revisit = false;
   bool graph = false;
+  std::int64_t slice_units = kUnlimitedWork;
   bool wheel = true;
   std::uint32_t seed = 1;
   for (int i = 1; i < argc; ++i) {
@@ -138,6 +181,8 @@ int main(int argc, char** argv) {
       revisit = true;
     } else if (std::strcmp(argv[i], "--graph") == 0) {
       graph = true;
+    } else if (std::strcmp(argv[i], "--slice") == 0 && i + 1 < argc) {
+      slice_units = std::strtoll(argv[++i], nullptr, 10);
     } else if (std::strcmp(argv[i], "--eig") == 0 && i + 1 < argc) {
       cfg.matcher.degeneracy_eig_threshold = std::strtof(argv[++i], nullptr);
     } else if (std::strcmp(argv[i], "--seed") == 0 && i + 1 < argc) {
@@ -145,7 +190,7 @@ int main(int argc, char** argv) {
     } else {
       std::fprintf(stderr,
                    "usage: %s [--out DIR] [--no-deskew] [--no-wheel] [--corridor | --revisit] "
-                   "[--graph] [--seed N] [--eig THRESHOLD]\n",
+                   "[--graph [--slice UNITS]] [--seed N] [--eig THRESHOLD]\n",
                    argv[0]);
       return 2;
     }
@@ -199,7 +244,10 @@ int main(int argc, char** argv) {
 
   sim::RunResult g;
   if (graph) {
-    g = sim::run_frontend(sc, cfg, true);
+    sim::BackendRun b;
+    b.enabled = true;
+    b.units_per_scan = slice_units;
+    g = sim::run_frontend(sc, cfg, b);
     report_graph(g);
   }
 

@@ -210,6 +210,7 @@ struct TimedSink final : Sink {
   FrontEnd* fe = nullptr;
   Backend* be = nullptr;
   RunResult* res = nullptr;
+  std::int64_t units = kUnlimitedWork;
   void on_imu(const ImuSample2d& s) override { fe->on_imu(s); }
   void on_wheel(const WheelSample& s) override { fe->on_wheel(s); }
   void on_scan(const Scan2d& s) override {
@@ -218,6 +219,18 @@ struct TimedSink final : Sink {
     const auto t1 = std::chrono::steady_clock::now();
     res->latency_ms.push_back(std::chrono::duration<double, std::milli>(t1 - t0).count());
     if (be == nullptr) {
+      return;
+    }
+    if (units != kUnlimitedWork) {
+      // Superloop: the front end has run; the backend takes the scan in, then one slice.
+      const std::int64_t before = be->stats().work_units;
+      be->intake(*fe);
+      const auto t2 = std::chrono::steady_clock::now();
+      res->units_outside_slices += be->stats().work_units - before;
+      res->slice_units.push_back(be->run_slice(*fe, SliceBudget::units(units)));
+      const auto t3 = std::chrono::steady_clock::now();
+      res->intake_us.push_back(std::chrono::duration<double, std::micro>(t2 - t1).count());
+      res->slice_us.push_back(std::chrono::duration<double, std::micro>(t3 - t2).count());
       return;
     }
     const std::uint32_t nodes = be->stats().n_nodes;
@@ -236,6 +249,13 @@ struct TimedSink final : Sink {
 }  // namespace
 
 RunResult run_frontend(const Scenario& sc, const Config& cfg, bool backend) {
+  BackendRun b;
+  b.enabled = backend;
+  return run_frontend(sc, cfg, b);
+}
+
+RunResult run_frontend(const Scenario& sc, const Config& cfg, const BackendRun& be) {
+  const bool backend = be.enabled;
   RunResult res;
   Collector col;
   col.traj = &sc.traj;
@@ -249,6 +269,7 @@ RunResult run_frontend(const Scenario& sc, const Config& cfg, bool backend) {
   timed.fe = fe.get();
   timed.be = res.backend.get();
   timed.res = &res;
+  timed.units = be.units_per_scan;
   auto scan = std::make_unique<Scan2d>();
   SyntheticLidar lidar(sc.world, sc.traj, sc.lidar, sc.seed);
 
@@ -282,6 +303,13 @@ RunResult run_frontend(const Scenario& sc, const Config& cfg, bool backend) {
     merger->run_once(timed);
   }
   merger->flush(timed);
+  if (backend && be.units_per_scan != kUnlimitedWork) {
+    // The robot stopped: idle periods until the backend has caught up.
+    while (!res.backend->idle()) {
+      (void)res.backend->run_slice(*fe, SliceBudget::units(be.units_per_scan));
+      ++res.drain_slices;
+    }
+  }
   res.stats = fe->stats();
   res.gyro_bias_rad_s = fe->gyro_bias();
   if (backend) {

@@ -31,7 +31,7 @@ add_executable(mss2d_tests tests/ring_test.cpp tests/merger_test.cpp tests/confi
                            tests/degeneracy_test.cpp tests/matcher_test.cpp
                            tests/motion_test.cpp tests/frontend_test.cpp
                            tests/pose_graph_test.cpp tests/loop_closer_test.cpp
-                           tests/backend_test.cpp)
+                           tests/backend_test.cpp tests/backend_slice_test.cpp)
 target_link_libraries(mss2d_tests PRIVATE mss2d mss2d_sim GTest::gtest_main Threads::Threads)
 target_compile_options(mss2d_tests PRIVATE -Wall -Wextra -Wpedantic)
 add_test(NAME mss2d_tests COMMAND mss2d_tests)
