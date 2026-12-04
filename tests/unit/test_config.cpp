@@ -714,7 +714,8 @@ TEST(Config, GnssFrameVariableKeys) {
       << pos.reason();
 }
 
-// Wheel-odometry robustness keys (ADR-035 gate, odometer at the fix time): off by default,
+// Wheel-odometry robustness keys (ADR-035 gate, odometer at the fix time, ADR-036
+// auto-disable): off by default,
 // threshold > 0.
 TEST(Config, WheelRobustKeys) {
   const auto cfg = load_config(kDefault);
@@ -722,12 +723,19 @@ TEST(Config, WheelRobustKeys) {
   const auto& w = cfg.value().wheel_odom;
   EXPECT_FALSE(w.gate_enabled);
   EXPECT_DOUBLE_EQ(w.gate_chi2, 16.266);
+  EXPECT_EQ(w.auto_disable_mismatch_chunks, 0);                // ADR-036: never
   EXPECT_FALSE(cfg.value().gnss.align_yaw_wheel_at_fix_time);  // gnss.md section 5.4
   const std::string base = read_file(kDefault);
   const auto bad_chi2 = parse_config(base, overlay("    wheel_odom:\n      gate_chi2: 0\n"));
   ASSERT_FALSE(bad_chi2.is_ok());
   EXPECT_TRUE(mentions(bad_chi2.reason(), "wheel_odom.gate_chi2: must be > 0 (got 0)"))
       << bad_chi2.reason();
+  const auto bad_chunks =
+      parse_config(base, overlay("    wheel_odom:\n      auto_disable_mismatch_chunks: -1\n"));
+  ASSERT_FALSE(bad_chunks.is_ok());
+  EXPECT_TRUE(
+      mentions(bad_chunks.reason(), "wheel_odom.auto_disable_mismatch_chunks: must be >= 0"))
+      << bad_chunks.reason();
 }
 
 TEST(Config, AllErrorsReported) {

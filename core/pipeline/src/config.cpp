@@ -524,6 +524,9 @@ Config read_config(Reader& r) {
       "wheel_odom.yaw_rate_sigma_radps", c.wheel_odom.yaw_rate_sigma_radps, Range::kNonNegative);
   r.field("wheel_odom.gate_enabled", c.wheel_odom.gate_enabled);
   r.field("wheel_odom.gate_chi2", c.wheel_odom.gate_chi2, Range::kPositive);
+  r.field("wheel_odom.auto_disable_mismatch_chunks",
+          c.wheel_odom.auto_disable_mismatch_chunks,
+          Range::kNonNegative);
 
   r.field("lidar.range_sigma_m", c.lidar.range_sigma_m, Range::kNonNegative);
 

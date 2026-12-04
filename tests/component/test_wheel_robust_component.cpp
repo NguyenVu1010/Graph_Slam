@@ -3,6 +3,7 @@
 //  - ADR-035 wheel_odom.gate_enabled: wheel slip (the speed over-reads for a few seconds).
 //  - gnss.align_yaw_wheel_at_fix_time (gnss.md section 5.4): a slow wheel rate whose samples
 //    fall at a varying phase of the GNSS fixes.
+//  - ADR-036 wheel_odom.auto_disable_mismatch_chunks: an odometer whose scale is wrong by 2x.
 #include <algorithm>
 #include <cmath>
 #include <cstdint>
@@ -197,6 +198,78 @@ TEST(WheelRobust, OdometerAtFixTimeLowNoise) {
     GTEST_SKIP() << "the front end follows the backend; measured with GTSAM";
   }
   odometer_at_fix_time_case(0.02, false, test_dir());
+}
+
+struct AutoDisableRun {
+  WheelRun r;
+  int n_alignments = 0;
+};
+
+AutoDisableRun auto_disable_run(const BoxWorldParams& p,
+                                const fs::path& data,
+                                const fs::path& dir,
+                                int chunks) {
+  const std::string wheel_keys =
+      "      auto_disable_mismatch_chunks: " + std::to_string(chunks) + "\n";
+  FixObserver obs(p);
+  detail::CoreTestHooks hooks;
+  hooks.observer = &obs;
+  AutoDisableRun out;
+  {
+    const HooksScope scope(&hooks);
+    out.r = run_case(p, true, data, dir, wheel_keys, "      align_yaw_from_track: true\n");
+  }
+  out.n_alignments = obs.n_alignments_;
+  return out;
+}
+
+// ADR-036. Box world with GNSS (0.5 m, 5 Hz), the track-yaw aligner and 40 s of cruise; the
+// odometer reads 2x (v and omega). The wheel factors pull the graph along the circle and every
+// chunk disagrees with the GNSS track, so the aligner never aligns and no GNSS factor enters.
+// With auto_disable_mismatch_chunks = 3 the wheel is switched off after three such chunks: no
+// more wheel factors, the aligner restarts without wheel data and aligns. Known answer: with the
+// right scale the switch never fires and the run is the same as with the flag off.
+TEST(WheelRobust, AutoDisableWrongOdometerScale) {
+  if (!kWithGtsam) {
+    GTEST_SKIP() << "needs the GTSAM backend (wheel and GNSS factors in the graph)";
+  }
+  const fs::path dir = test_dir();
+  BoxWorldParams good;
+  good.motion_s = 40.0;
+  BoxWorldParams bad = good;
+  bad.wheel_scale = 2.0;
+  ASSERT_TRUE(test::write_box_dataset(dir / "good", good).is_ok());
+  ASSERT_TRUE(test::write_box_dataset(dir / "bad", bad).is_ok());
+  const AutoDisableRun good_off = auto_disable_run(good, dir / "good", dir / "good_off", 0);
+  const AutoDisableRun good_on = auto_disable_run(good, dir / "good", dir / "good_on", 3);
+  const AutoDisableRun bad_off = auto_disable_run(bad, dir / "bad", dir / "bad_off", 0);
+  const AutoDisableRun bad_on = auto_disable_run(bad, dir / "bad", dir / "bad_on", 3);
+  const auto line = [](const char* name, const AutoDisableRun& a) {
+    std::printf(
+        "[ wheel 2x ] %-9s ATE %.4f m, max yaw %.3f deg, %llu wheel mismatches, disabled %llu, "
+        "%llu odom factors (%llu dropped), %d alignments, %llu gnss factors\n",
+        name,
+        a.r.e.ate_m,
+        a.r.e.max_yaw_deg,
+        static_cast<unsigned long long>(a.r.stats.n_gnss_wheel_mismatch),
+        static_cast<unsigned long long>(a.r.stats.n_wheel_auto_disabled),
+        static_cast<unsigned long long>(a.r.stats.n_odom_factors),
+        static_cast<unsigned long long>(a.r.stats.n_odom_dropped_disabled),
+        a.n_alignments,
+        static_cast<unsigned long long>(a.r.stats.n_gnss_factors));
+  };
+  line("good off", good_off);
+  line("good on", good_on);
+  line("2x off", bad_off);
+  line("2x on", bad_on);
+  EXPECT_EQ(good_on.r.stats.n_wheel_auto_disabled, 0U);
+  EXPECT_EQ(good_on.r.e.ate_m, good_off.r.e.ate_m);
+  EXPECT_EQ(bad_off.r.stats.n_wheel_auto_disabled, 0U);
+  EXPECT_EQ(bad_on.r.stats.n_wheel_auto_disabled, 1U);
+  EXPECT_GT(bad_on.r.stats.n_odom_dropped_disabled, 0U);
+  EXPECT_GE(bad_on.n_alignments, 1);
+  EXPECT_GT(bad_on.r.stats.n_gnss_factors, bad_off.r.stats.n_gnss_factors);
+  EXPECT_LT(bad_on.r.e.ate_m, bad_off.r.e.ate_m);
 }
 
 }  // namespace

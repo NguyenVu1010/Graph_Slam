@@ -199,6 +199,8 @@ struct CoreCounters {
   std::uint64_t n_odom_factors = 0;              ///< wheel factors added
   std::uint64_t n_odom_rejected = 0;             ///< wheel deltas dropped by the time check
   std::uint64_t n_odom_gated = 0;                ///< wheel deltas dropped by the ADR-035 gate
+  std::uint64_t n_wheel_auto_disabled = 0;       ///< ADR-036: 1 once the wheel was switched off
+  std::uint64_t n_odom_dropped_disabled = 0;     ///< ADR-036: wheel factors dropped after that
   std::uint64_t n_backend_failures = 0;          ///< optimize() errors (stub build: every keyframe)
   std::uint64_t n_gravity_factor_gated = 0;      ///< kf-0 gravity factor not added (rest gate)
   std::uint64_t n_gravity_factor_removed = 0;    ///< removed by the chi-square check (ADR-020)

@@ -1052,6 +1052,10 @@ CoreCounters EstimatorCore::counters() const {
   c.n_gnss_rejected = b.n_gnss_rejected;
   c.n_gnss_realign = b.n_gnss_realign;
   c.n_gnss_wheel_mismatch = b.n_gnss_wheel_mismatch;
+  // ADR-036: the backend drops the wheel factors the front end sent after the switch-off.
+  c.n_wheel_auto_disabled = b.n_wheel_auto_disabled;
+  c.n_odom_dropped_disabled = b.n_odom_dropped_disabled;
+  c.n_odom_factors -= b.n_odom_dropped_disabled;
   c.n_gnss_frontend_wheel_disagree = b.n_gnss_frontend_wheel_disagree;
   c.n_gnss_prealign_attached = b.n_gnss_prealign_attached;
   c.n_gnss_prealign_static = b.n_gnss_prealign_static;

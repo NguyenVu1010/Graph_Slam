@@ -395,7 +395,9 @@ void GnssTrackYawAligner::close_chunk() {
     // The wheel-sample gaps the odometer interpolated across widen it by their bound (G9).
     const double tol_m = reverse_nsigma_ * std::sqrt(rec.var_m2) +
                          slip_frac_ * recent_.wheel_disp_m + recent_.wheel_gap_m;
-    if (std::abs(std::max(rec.r_m, 0.0) - recent_.wheel_disp_m) > tol_m) {
+    const bool mismatch = std::abs(std::max(rec.r_m, 0.0) - recent_.wheel_disp_m) > tol_m;
+    wheel_mismatch_streak_ = mismatch ? wheel_mismatch_streak_ + 1 : 0;
+    if (mismatch) {
       ++n_wheel_mismatches_;
       recent_ = Segments{};
       restart_pending_ = true;

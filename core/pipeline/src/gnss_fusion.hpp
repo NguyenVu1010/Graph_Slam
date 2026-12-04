@@ -261,6 +261,21 @@ class GnssFusion {
     return track_mismatches_before_ +
            static_cast<std::uint64_t>(track_aligner_.n_wheel_mismatches());
   }
+  /// Consecutive mismatching wheel/GNSS checks of the track-yaw aligner in use
+  /// (gnss::GnssTrackYawAligner::wheel_mismatch_streak).
+  [[nodiscard]] int track_wheel_mismatch_streak() const {
+    return track_aligner_.wheel_mismatch_streak();
+  }
+  /// ADR-036 (wheel_odom.auto_disable_mismatch_chunks): the wheel is dropped. The track-yaw
+  /// aligner is rebuilt empty (its segments carry wheel signs and a pending wheel restart that no
+  /// later wheel data can clear); its counters are kept in the totals. The caller passes no
+  /// wheel readings from now on. T_e_w() and aligned() are unchanged. No allocation.
+  void drop_wheel() {
+    track_mismatches_before_ += static_cast<std::uint64_t>(track_aligner_.n_wheel_mismatches());
+    track_fe_disagree_before_ +=
+        static_cast<std::uint64_t>(track_aligner_.n_frontend_wheel_disagreements());
+    track_aligner_ = gnss::GnssTrackYawAligner(cfg_, T_b_o_);
+  }
   /// Backlog G3: chunks at which the track-yaw aligner's observed front end held a segment still
   /// while the wheels moved (gnss::GnssTrackYawAligner::n_frontend_wheel_disagreements), over all
   /// aligners.

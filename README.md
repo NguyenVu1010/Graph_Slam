@@ -406,6 +406,12 @@ Wheel-odometry robustness (`docs/derivations/wheel_odom.md` section 7), each off
   aligner gets the wheel odometer at the fix time instead of at the last wheel sample. With a
   2 Hz wheel the reading error drops from 0.05 m to 0; `Stats::n_gnss_wheel_mismatch` and the
   yaw sigma at alignment do not change in the box world.
+- `wheel_odom.auto_disable_mismatch_chunks` (ADR-036, 0 = never): after that many chunks in a
+  row at which the track-yaw aligner (`gnss.align_yaw_from_track`) finds the GNSS track and the
+  wheel travel in disagreement, the wheel is switched off for the rest of the run: no more wheel
+  factors (`Stats::n_odom_dropped_disabled`), no wheel readings to the aligner, one warning,
+  `Stats::n_wheel_auto_disabled`. Box world with a 2x odometer scale and 3 chunks: ATE 2.94 m
+  off, 2.48 m on (max yaw error 108 deg -> 15 deg; GNSS aligns instead of never).
 
 `gnss.enabled` is off in `config/default.yaml` until multipath and outage are evaluated; the
 sim scenarios turn it on by overlay. `backend.gnss_frame_variable` (ADR-019, default on)

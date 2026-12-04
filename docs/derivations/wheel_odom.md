@@ -5,7 +5,8 @@ Implemented in `core/odom/src/wheel_integrator.cpp` (`mss::odom::WheelIntegrator
 `docs/conventions.md` and `docs/derivations/lie_conventions.md`: `T_a_b` maps points from
 `b` to `a`, right perturbation `T <- T * Exp(xi)`, SE(3) tangent `xi = [rho, phi]`.
 Tests: O-01 and O-02 of `docs/Test_CI_CD.md` plus the unit/component tests in section 6.
-Section 7 is the odometry/LiDAR consistency gate (ADR-035).
+Section 7 is the odometry/LiDAR consistency gate (ADR-035), section 8 the switch-off of the
+wheel after persistent wheel/GNSS mismatches (ADR-036).
 
 ## 1. Model
 
@@ -162,6 +163,7 @@ The translation part of `T_w_b` does not enter the residual (zero columns).
 | Section 5 `r_nh`, `J_rnh_xi`, `J_rnh_v` | `OdomResidual.O02_ResidualProportionalToLateralVelocity`, `OdomResidual.O02_JacobiansMatchNumerical` |
 | End to end | `OdomComponent.KeyframeChainOnSyntheticTrajectory`, `OdomComponent.InjectedLateralSlipShowsInResidual` |
 | Section 7 gate | `OdomGate.*` (unit), `WheelRobust.SlipGateKeepsAteOfCleanRun` (component) |
+| Section 8 auto-disable | `GnssTrackYawHardening.WheelMismatchStreakCountsAndResets` (unit), `WheelRobust.AutoDisableWrongOdometerScale` (component) |
 
 ## 7. Odometry/LiDAR consistency gate (ADR-035)
 
@@ -202,3 +204,39 @@ over-reading by 0.5 m/s (2x) from 9 s to 13 s:
 | no slip, gate on | 0.0054 | 22 | 0 |
 | slip, gate off | 0.7234 | 20 | 0 |
 | slip, gate on | 0.0052 | 15 | 7 |
+
+## 8. Switching the wheel off after persistent wheel/GNSS mismatches (ADR-036)
+
+The track-yaw aligner (`gnss.align_yaw_from_track`) compares, at each chunk, the GNSS track
+since its last mismatch with the wheel travel (`docs/derivations/gnss.md` section 5.1) and
+counts the disagreements in `Stats::n_gnss_wheel_mismatch`. An odometer that over-reads by 2x
+disagrees at every chunk, so the aligner never aligns, and its factors pull the graph the whole
+run. `GnssTrackYawAligner::wheel_mismatch_streak()` counts the checks in a row that found a
+mismatch (0 after one that agreed).
+
+With `wheel_odom.auto_disable_mismatch_chunks = N > 0`, the backend switches the wheel off for
+the rest of the run when the streak reaches `N`:
+
+- the track-yaw aligner is rebuilt empty, because its segments carry wheel signs and a pending
+  wheel restart that later wheel data can no longer clear; its counters stay in the totals;
+- later fixes reach the aligner without wheel readings (odometer and gap bound NaN), so it
+  aligns as without wheel data (front-end travel, forward-driving fallback);
+- the wheel factors the front end still sends are dropped (`Stats::n_odom_dropped_disabled`,
+  not in `n_odom_factors`);
+- one warning, `Stats::n_wheel_auto_disabled = 1`.
+
+The front end keeps integrating the wheel (the IMU rest gate still reads it). The switch is not
+undone: a scale error does not go away, and switching back would need its own consistency test.
+
+Box world (`WheelRobust.AutoDisableWrongOdometerScale`), GNSS 0.5 m at 5 Hz, track-yaw aligner,
+40 s of cruise, `N = 3`:
+
+| Run | ATE (m) | Max yaw error | Mismatches | Odom factors (dropped) | Alignments | GNSS factors |
+| --- | --- | --- | --- | --- | --- | --- |
+| scale 1, off | 0.0044 | 0.04 deg | 0 | 58 (0) | 1 | 159 |
+| scale 1, on | 0.0044 | 0.04 deg | 0 | 58 (0) | 1 | 159 |
+| scale 2, off | 2.9364 | 108.1 deg | 14 | 51 (0) | 0 | 0 |
+| scale 2, on | 2.4768 | 14.9 deg | 3 | 10 (44) | 1 | 92 |
+
+The switch fires after three chunks (6 s). Then GNSS aligns and enters the graph. The ATE is
+still high, because the estimates published before the switch (10 factors at 2x) count in it.

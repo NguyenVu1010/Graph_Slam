@@ -269,6 +269,13 @@ mss_node:
       # Box world with 4 s of slip at 2x speed: see docs/derivations/wheel_odom.md section 7.
       gate_enabled: false
       gate_chi2: 16.266        # chi-square threshold, 3 DoF (> 0); 16.266 = 0.999 quantile
+      # ADR-036: after this many consecutive chunks (gnss.align_yaw_chunk_fixes fixes each) at
+      # which the track-yaw aligner finds the GNSS track and the wheel travel in disagreement
+      # (Stats::n_gnss_wheel_mismatch), the wheel is switched off for the rest of the run: no more
+      # wheel factors, no wheel readings to the aligner, one warning, Stats::n_wheel_auto_disabled.
+      # Acts only with gnss.enabled and gnss.align_yaw_from_track. Chunks (>= 0; 0: never).
+      # Box world with a 2x odometer scale: see docs/derivations/wheel_odom.md section 8.
+      auto_disable_mismatch_chunks: 0
     lidar:
       range_sigma_m: 0.03  # range noise sigma, m
 
