@@ -60,6 +60,7 @@ Latency benchmark and dataset replay (no ROS). Convert a bag once, then replay i
 ```sh
 python tools/bag_to_mssdata.py <bag> <out> --pipeline-config config/sim/warehouse.yaml
 mss_bench <default.yaml> <mssdata-dir> [--overlay x.yaml] --out DIR [--map-out FILE.pcd] [--pace X]
+          [--mode sequential|threaded] [--pin-cores] [--sched-fifo] [--lock-memory]
 ```
 
 `--out` is required; `DIR` receives `est.tum` and `bench.json`, and a summary table goes to
@@ -472,6 +473,18 @@ searches in flight at most, then refused and counted in `n_loop_requests_dropped
 adds the verified loops at the next keyframe it handles. `flush()` and `stop()` let the backend
 handle every queued message and every loop search in flight before they join the threads.
 Such runs are not bit-reproducible; baselines and E-02 use `deterministic: true`.
+
+Thread scheduling (ADR-033 decision 6, `realtime.*`, all off by default): `pin_cores` pins the
+front-end, backend and loop threads to `frontend_core`, `backend_core`, `loop_core` (-1 leaves one
+unpinned), `frontend_sched_fifo` runs the front-end under `SCHED_FIFO` at `frontend_priority`,
+`backend_nice` / `loop_nice` set the nice value of the other two, and `lock_memory` calls
+`mlockall`. Linux only; a setting the process may not apply (no `CAP_SYS_NICE`, rtprio or memlock
+limit, a core outside the cpuset) logs one warning and counts in `n_realtime_failures`, the run
+goes on. `mss_bench --mode sequential|threaded --pin-cores --sched-fifo --lock-memory` overrides
+those flags for one run, and `bench.json` adds the per-thread figures: `backend_keyframe_ms_*` and
+`loop_search_ms_*` (p50 / p95 / max), `frontend_cpu_s`, `backend_cpu_s`, `loop_cpu_s`,
+`process_cpu_s`, `n_realtime_applied` / `n_realtime_failures`. `tools/pi5/measure_realtime.sh`
+runs the comparison table on the Pi 5; `docs/realtime.md` explains the setup and the privileges.
 
 ## Before committing
 

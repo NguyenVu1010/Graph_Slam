@@ -373,6 +373,19 @@ class EstimatorCore {
   void run_loop();
   void request_loop_stop();
 
+  /// ADR-033 decision 7: CPU time (ns) of the backend and loop threads, summed over every start()
+  /// (each thread publishes its own after every message / search and when it returns; 0 when the
+  /// thread never ran, so on the sequential path that work is in the caller's CPU time).
+  [[nodiscard]] std::int64_t backend_cpu_ns() const { return backend_cpu_ns_.load(); }
+  [[nodiscard]] std::int64_t loop_cpu_ns() const { return loop_cpu_ns_.load(); }
+  /// Wall time per backend keyframe and per loop search (KeyframeBackend), any thread.
+  [[nodiscard]] const LatencyRecorder& keyframe_latency() const {
+    return backend_.keyframe_latency();
+  }
+  [[nodiscard]] const LatencyRecorder& loop_search_latency() const {
+    return backend_.loop_search_latency();
+  }
+
  private:
   // ADR-033 front-end side. A keyframe needs a free slot in the queue and a free cloud slot
   // (chosen into cloud_slot_); checked before any keyframe state changes.
@@ -513,6 +526,10 @@ class EstimatorCore {
   std::array<common::NavState, kMaxPendingKeyframes> pending_x0_;
   BackendUpdate held_update_;  // popped, but its snapshot was not published yet
   bool has_held_update_ = false;
+  // ADR-033 decision 7: written only by the backend / loop thread (base of the earlier threads
+  // plus its own CPU clock), read by stats().
+  std::atomic<std::int64_t> backend_cpu_ns_{0};
+  std::atomic<std::int64_t> loop_cpu_ns_{0};
   [[nodiscard]] CoreObserver* observer() const {
     return hooks_ != nullptr ? hooks_->observer : nullptr;
   }

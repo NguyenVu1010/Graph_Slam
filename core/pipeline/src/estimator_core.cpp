@@ -17,6 +17,7 @@
 #include "frames.hpp"
 #include "gravity_rest.hpp"
 #include "imu_trajectory_builder.hpp"
+#include "thread_setup.hpp"
 
 namespace mss::pipeline::detail {
 
@@ -740,6 +741,7 @@ void EstimatorCore::request_loop_stop() {
 void EstimatorCore::run_loop() {
   LoopChannel& c = *loop_chan_;
   const LockedRelativeCovariance rel(backend_, chan_->backend_mutex);
+  const std::int64_t cpu_base = loop_cpu_ns_.load();  // the earlier loop threads (start/stop)
   for (;;) {
     std::size_t k = 0;
     if (c.requests.pop(k)) {
@@ -751,11 +753,13 @@ void EstimatorCore::run_loop() {
       s.rel_error = rel.last_error();
       ++c.n_searched;
       (void)c.results.push(k);  // cannot fail: one entry per slot
+      loop_cpu_ns_.store(cpu_base + thread_cpu_ns());
       notify_backend();
       continue;
     }
     if (c.stop.load()) {
       if (c.requests.empty()) {
+        loop_cpu_ns_.store(cpu_base + thread_cpu_ns());
         return;
       }
       continue;
@@ -779,14 +783,17 @@ void EstimatorCore::request_backend_stop() {
 
 void EstimatorCore::run_backend() {
   BackendChannel& c = *chan_;
+  const std::int64_t cpu_base = backend_cpu_ns_.load();  // the earlier backend threads
   for (;;) {
     if (c.to_backend.pop(c.msg)) {
       handle_backend_msg(c.msg);
+      backend_cpu_ns_.store(cpu_base + thread_cpu_ns());
       continue;
     }
     if (c.stop.load()) {
       if (c.to_backend.empty()) {
         finish_loop_searches();
+        backend_cpu_ns_.store(cpu_base + thread_cpu_ns());
         return;  // every message sent before the stop request is handled
       }
       continue;

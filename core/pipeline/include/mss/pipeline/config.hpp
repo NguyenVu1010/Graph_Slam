@@ -31,14 +31,25 @@ struct FramesConfig {
   common::Vec3 p_b_g = common::Vec3::Zero();  // m, GNSS lever arm in body (YAML: p_b_g_m)
 };
 
-// YAML: realtime.*  Bounded queues and scheduling (ADR-005).
+// YAML: realtime.*  Bounded queues (ADR-005) and thread scheduling (ADR-033 decision 6). The
+// scheduling keys default to "leave the threads as the OS made them". They are applied by
+// Estimator::apply_frontend_realtime() (front-end: the caller's thread) and by the backend and
+// loop threads when they start. Linux only: elsewhere, or without the privilege, each requested
+// setting logs a warning and is counted (Estimator::Stats::n_realtime_failures), never fatal.
 struct RealtimeConfig {
   int scan_queue_depth = 0;             // scans (> 0)
   int imu_queue_depth = 0;              // samples (> 0)
   int aux_queue_depth = 0;              // GNSS / wheel messages (> 0)
   std::size_t max_points_per_scan = 0;  // ScanFrame capacity reserved once (> 0)
-  bool pin_cores = false;               // pin estimator threads to cores
-  int priority = 0;                     // SCHED_FIFO priority, 0 = default scheduler
+  bool pin_cores = false;               // pin each estimator thread to its core below
+  int frontend_core = -1;               // CPU index in [0, 1023], -1 = leave unpinned
+  int backend_core = -1;                // CPU index in [0, 1023], -1 = leave unpinned
+  int loop_core = -1;                   // CPU index in [0, 1023], -1 = leave unpinned
+  bool frontend_sched_fifo = false;     // SCHED_FIFO on the front-end thread
+  int frontend_priority = 1;            // SCHED_FIFO priority in [1, 99]
+  int backend_nice = 0;                 // nice of the backend thread in [-20, 19], 0 = unchanged
+  int loop_nice = 0;                    // nice of the loop thread in [-20, 19], 0 = unchanged
+  bool lock_memory = false;             // mlockall(MCL_CURRENT | MCL_FUTURE), with the front-end
 };
 
 // YAML: lidar.*

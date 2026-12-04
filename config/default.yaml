@@ -517,5 +517,16 @@ mss_node:
       imu_queue_depth: 400           # bounded IMU queue, samples
       aux_queue_depth: 32            # bounded GNSS / wheel queues, messages
       max_points_per_scan: 65536     # ScanFrame capacity reserved once, points
-      pin_cores: false               # pin estimator threads to cores (Pi5)
-      priority: 0                    # SCHED_FIFO priority, 0 = default scheduler
+      # Thread scheduling (ADR-033 decision 6). The defaults leave every thread as the OS made
+      # it. Linux only. Without the privilege (CAP_SYS_NICE, or rtprio / nice / memlock limits)
+      # or on another OS each requested setting logs one warning, counts in
+      # n_realtime_failures and the run goes on. docs/realtime.md: how to grant it on the Pi 5.
+      pin_cores: false               # pin each thread to its core below (Pi 5: 1, 2, 3)
+      frontend_core: 1               # CPU index, -1 = leave the front-end unpinned
+      backend_core: 2                # CPU index, -1 = leave the backend thread unpinned
+      loop_core: 3                   # CPU index, -1 = leave the loop thread unpinned
+      frontend_sched_fifo: false     # SCHED_FIFO on the front-end (the run_once() thread)
+      frontend_priority: 50          # SCHED_FIFO priority, 1..99
+      backend_nice: 0                # nice of the backend thread, -20..19, 0 = unchanged
+      loop_nice: 0                   # nice of the loop thread, -20..19, 0 = unchanged
+      lock_memory: false             # mlockall: no page faults after start-up (memlock limit)

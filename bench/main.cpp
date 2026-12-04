@@ -1,7 +1,8 @@
 // Latency benchmark and dataset replay. Runs on Pi5 without ROS.
 //
 // Usage: mss_bench <default.yaml> <mssdata-dir> [--overlay x.yaml] --out DIR [--map-out FILE]
-//                  [--pace X]
+//                  [--pace X] [--mode sequential|threaded] [--pin-cores] [--sched-fifo]
+//                  [--lock-memory]
 //
 // Replays an mssdata dataset (ADR-014) in time order into pipeline::Estimator: IMU, GNSS
 // and wheel records go to push_imu/push_gnss/push_odom, scans to push_scan; ground-truth
@@ -11,13 +12,19 @@
 // is the front-end's; the run is then not bit-reproducible. Replayed faster than the sensors, the
 // front-end outruns the backend and its map lags behind; --pace X feeds each scan no earlier than
 // its sensor time since the first scan divided by X (1 = real time; default: as fast as
-// possible), the way to bench the threaded mode. Writes
+// possible), the way to bench the threaded mode. --mode overrides `deterministic` (sequential =
+// true, threaded = false); --pin-cores, --sched-fifo and --lock-memory set realtime.pin_cores,
+// realtime.frontend_sched_fifo and realtime.lock_memory (ADR-033 decision 6; the cores, priority
+// and nice values stay those of the YAML), so tools/pi5/measure_realtime.sh needs no overlay per
+// case. The replay thread is the front-end: it applies its settings after start(). Writes
 // only under DIR:
 //   DIR/est.tum     one line per scan that produced an estimate, from latest_state(); none
 //                   before the IMU static initialisation (imu.init_window_s of still data)
 //   DIR/bench.json  Estimator::Stats, replay wall time, record counts per stream and the
 //                   per-scan processing latency (scan_process_ms_p50/p95/p99/max, PF-01, from
-//                   n_latency_samples samples; n_latency_dropped did not fit the buffer)
+//                   n_latency_samples samples; n_latency_dropped did not fit the buffer), the
+//                   per-thread latency and CPU time (ADR-033 decision 7), the process CPU time
+//                   (process_cpu_s, every thread) and the mode and realtime flags of the run
 //   DIR/kf_opt.tum  the stored keyframes at the backend's optimised poses after the replay
 //                   (T_w_b, from Estimator::visit_map): the smoothed trajectory, which a loop
 //                   closure corrects backwards, unlike est.tum (the online estimate). Only
@@ -46,6 +53,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <ctime>
 #include <exception>
 #include <filesystem>
 #include <optional>
@@ -80,13 +88,17 @@ struct Args {
   fs::path out;
   std::optional<fs::path> map_out;
   double pace = 0.0;  // --pace X: scans at X times the sensor rate; 0 = as fast as possible
+  std::optional<bool> deterministic;  // --mode: overrides the YAML
+  bool pin_cores = false;             // --pin-cores: realtime.pin_cores = true
+  bool sched_fifo = false;            // --sched-fifo: realtime.frontend_sched_fifo = true
+  bool lock_memory = false;           // --lock-memory: realtime.lock_memory = true
 };
 
 void usage(const char* argv0) {
   std::fprintf(
       stderr,
       "usage: %s <default.yaml> <mssdata-dir> [--overlay x.yaml] --out DIR [--map-out FILE] "
-      "[--pace X]\n",
+      "[--pace X] [--mode sequential|threaded] [--pin-cores] [--sched-fifo] [--lock-memory]\n",
       argv0);
 }
 
@@ -97,13 +109,24 @@ std::optional<Args> parse_args(int argc, char** argv) {
   for (int i = 1; i < argc; ++i) {
     const char* arg = argv[i];
     if (std::strcmp(arg, "--overlay") == 0 || std::strcmp(arg, "--out") == 0 ||
-        std::strcmp(arg, "--map-out") == 0 || std::strcmp(arg, "--pace") == 0) {
+        std::strcmp(arg, "--map-out") == 0 || std::strcmp(arg, "--pace") == 0 ||
+        std::strcmp(arg, "--mode") == 0) {
       if (i + 1 >= argc) {
         std::fprintf(stderr, "mss_bench: %s needs a value\n", arg);
         return std::nullopt;
       }
       if (std::strcmp(arg, "--overlay") == 0) {
         a.overlay = fs::path(argv[++i]);
+      } else if (std::strcmp(arg, "--mode") == 0) {
+        const char* m = argv[++i];
+        if (std::strcmp(m, "sequential") == 0) {
+          a.deterministic = true;
+        } else if (std::strcmp(m, "threaded") == 0) {
+          a.deterministic = false;
+        } else {
+          std::fprintf(stderr, "mss_bench: --mode needs sequential or threaded\n");
+          return std::nullopt;
+        }
       } else if (std::strcmp(arg, "--pace") == 0) {
         char* end = nullptr;
         a.pace = std::strtod(argv[++i], &end);
@@ -117,6 +140,12 @@ std::optional<Args> parse_args(int argc, char** argv) {
         a.out = fs::path(argv[++i]);
         have_out = true;
       }
+    } else if (std::strcmp(arg, "--pin-cores") == 0) {
+      a.pin_cores = true;
+    } else if (std::strcmp(arg, "--sched-fifo") == 0) {
+      a.sched_fifo = true;
+    } else if (std::strcmp(arg, "--lock-memory") == 0) {
+      a.lock_memory = true;
     } else if (std::strncmp(arg, "--", 2) == 0) {
       std::fprintf(stderr, "mss_bench: unknown option %s\n", arg);
       return std::nullopt;
@@ -193,6 +222,8 @@ void write_tum_line(std::FILE* f, const mss::common::NavState& s) {
 
 bool write_json(const fs::path& path,
                 const mss::pipeline::Estimator::Stats& st,
+                const mss::pipeline::Config& cfg,
+                double process_cpu_s,
                 double replay_wall_s,
                 const Counts& c,
                 const ScanLatency& lat) {
@@ -306,6 +337,28 @@ bool write_json(const fs::path& path,
                "  \"loop_latency_ms_max\": %.3f,\n"
                "  \"push_scan_us_p50\": %.3f,\n"
                "  \"push_scan_us_p95\": %.3f,\n"
+               "  \"backend_keyframe_ms_p50\": %.3f,\n"
+               "  \"backend_keyframe_ms_p95\": %.3f,\n"
+               "  \"backend_keyframe_ms_max\": %.3f,\n"
+               "  \"n_backend_keyframe_samples\": %" PRIu64
+               ",\n"
+               "  \"loop_search_ms_p50\": %.3f,\n"
+               "  \"loop_search_ms_p95\": %.3f,\n"
+               "  \"loop_search_ms_max\": %.3f,\n"
+               "  \"n_loop_search_samples\": %" PRIu64
+               ",\n"
+               "  \"frontend_cpu_s\": %.6f,\n"
+               "  \"backend_cpu_s\": %.6f,\n"
+               "  \"loop_cpu_s\": %.6f,\n"
+               "  \"process_cpu_s\": %.6f,\n"
+               "  \"n_realtime_applied\": %" PRIu64
+               ",\n"
+               "  \"n_realtime_failures\": %" PRIu64
+               ",\n"
+               "  \"deterministic\": %s,\n"
+               "  \"realtime_pin_cores\": %s,\n"
+               "  \"realtime_frontend_sched_fifo\": %s,\n"
+               "  \"realtime_lock_memory\": %s,\n"
                "  \"scan_process_ms_p50\": %.6f,\n"
                "  \"scan_process_ms_p95\": %.6f,\n"
                "  \"scan_process_ms_p99\": %.6f,\n"
@@ -382,6 +435,24 @@ bool write_json(const fs::path& path,
                st.loop_latency_ms_max,
                st.push_scan_us_p50,
                st.push_scan_us_p95,
+               st.backend_keyframe_ms_p50,
+               st.backend_keyframe_ms_p95,
+               st.backend_keyframe_ms_max,
+               st.n_backend_keyframe_samples,
+               st.loop_search_ms_p50,
+               st.loop_search_ms_p95,
+               st.loop_search_ms_max,
+               st.n_loop_search_samples,
+               st.frontend_cpu_s,
+               st.backend_cpu_s,
+               st.loop_cpu_s,
+               process_cpu_s,
+               st.n_realtime_applied,
+               st.n_realtime_failures,
+               cfg.deterministic ? "true" : "false",
+               cfg.realtime.pin_cores ? "true" : "false",
+               cfg.realtime.frontend_sched_fifo ? "true" : "false",
+               cfg.realtime.lock_memory ? "true" : "false",
                lat.p50_ms,
                lat.p95_ms,
                lat.p99_ms,
@@ -421,6 +492,24 @@ void print_table(const fs::path& dataset,
               lat.p95_ms,
               lat.p99_ms,
               lat.max_ms);
+  std::printf("backend keyframe p50 %.3f ms, p95 %.3f ms, max %.3f ms (%" PRIu64 " keyframes)\n",
+              st.backend_keyframe_ms_p50,
+              st.backend_keyframe_ms_p95,
+              st.backend_keyframe_ms_max,
+              st.n_backend_keyframe_samples);
+  std::printf("loop search p50 %.3f ms, p95 %.3f ms, max %.3f ms (%" PRIu64 " searches)\n",
+              st.loop_search_ms_p50,
+              st.loop_search_ms_p95,
+              st.loop_search_ms_max,
+              st.n_loop_search_samples);
+  std::printf(
+      "cpu front-end %.3f s, backend %.3f s, loop %.3f s; realtime settings applied %" PRIu64
+      ", failed %" PRIu64 "\n",
+      st.frontend_cpu_s,
+      st.backend_cpu_s,
+      st.loop_cpu_s,
+      st.n_realtime_applied,
+      st.n_realtime_failures);
   std::printf("replay wall time %.3f s\n", replay_wall_s);
 }
 
@@ -739,12 +828,20 @@ int main(int argc, char** argv) {
     return kExitError;
   }
 
-  const auto cfg = mss::pipeline::load_config(args->config, args->overlay);
-  if (!cfg) {
-    std::fprintf(stderr, "mss_bench: config error:\n%s\n", cfg.reason().c_str());
+  const auto loaded = mss::pipeline::load_config(args->config, args->overlay);
+  if (!loaded) {
+    std::fprintf(stderr, "mss_bench: config error:\n%s\n", loaded.reason().c_str());
     return kExitError;
   }
-  const std::size_t max_points = cfg.value().realtime.max_points_per_scan;
+  mss::pipeline::Config cfg = loaded.value();
+  if (args->deterministic) {  // --mode; backend.single_thread follows it as in load_config
+    cfg.deterministic = *args->deterministic;
+    cfg.backend.single_thread = cfg.deterministic;
+  }
+  cfg.realtime.pin_cores = cfg.realtime.pin_cores || args->pin_cores;
+  cfg.realtime.frontend_sched_fifo = cfg.realtime.frontend_sched_fifo || args->sched_fifo;
+  cfg.realtime.lock_memory = cfg.realtime.lock_memory || args->lock_memory;
+  const std::size_t max_points = cfg.realtime.max_points_per_scan;
   auto opened = mss::io::DatasetReader::open(args->dataset, max_points);
   if (!opened) {
     std::fprintf(stderr, "mss_bench: dataset error: %s\n", opened.reason().c_str());
@@ -755,7 +852,7 @@ int main(int argc, char** argv) {
   // The constructor may throw on an invalid realtime config (initialisation errors).
   std::optional<mss::pipeline::Estimator> est;
   try {
-    est.emplace(cfg.value());
+    est.emplace(cfg);
   } catch (const std::exception& e) {
     std::fprintf(stderr, "mss_bench: estimator init error: %s\n", e.what());
     return kExitError;
@@ -781,12 +878,15 @@ int main(int argc, char** argv) {
 
   mss::common::ScanFrame scan(max_points);
   mss::io::Record rec;
-  Replayer replayer(*est, cfg.value().realtime, tum, reader.index().n_lidar);
+  Replayer replayer(*est, cfg.realtime, tum, reader.index().n_lidar);
   // deterministic: false starts the ADR-033 backend thread (no-op otherwise); flush() at the end
   // of the replay joins it after it handled every keyframe, before the outputs are read.
   est->start();
+  // ADR-033 decision 6: this thread is the front-end (realtime.*: core, SCHED_FIFO, mlockall).
+  est->apply_frontend_realtime();
   int status = 0;
   const auto t0 = std::chrono::steady_clock::now();
+  const std::clock_t cpu0 = std::clock();
   bool have_first_scan = false;
   mss::common::Timestamp first_scan_t{};
   for (;;) {
@@ -812,6 +912,8 @@ int main(int argc, char** argv) {
   }
   replayer.finish();
   const std::chrono::duration<double> wall = std::chrono::steady_clock::now() - t0;
+  const double process_cpu_s =
+      static_cast<double>(std::clock() - cpu0) / static_cast<double>(CLOCKS_PER_SEC);
 
   if (std::fclose(tum) != 0) {
     std::fprintf(stderr, "mss_bench: cannot write %s\n", tum_path.c_str());
@@ -823,12 +925,12 @@ int main(int argc, char** argv) {
   const mss::pipeline::Estimator::Stats st = est->stats();
   const Counts& counts = replayer.counts();
   const ScanLatency lat = replayer.latency();
-  if (!write_json(json_path, st, wall.count(), counts, lat)) {
+  if (!write_json(json_path, st, cfg, process_cpu_s, wall.count(), counts, lat)) {
     std::fprintf(stderr, "mss_bench: cannot write %s\n", json_path.c_str());
     return kExitError;
   }
   print_table(args->dataset, st, wall.count(), counts, lat);
-  if (!write_keyframe_trajectory(*est, cfg.value().frames.T_b_l, args->out / "kf_opt.tum")) {
+  if (!write_keyframe_trajectory(*est, cfg.frames.T_b_l, args->out / "kf_opt.tum")) {
     return kExitError;
   }
   if (!write_loops(*est, args->out / "loops.csv")) {

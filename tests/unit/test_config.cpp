@@ -99,6 +99,60 @@ TEST(Config, MapExportVoxelValidated) {
   }
 }
 
+// ADR-033 decision 6: realtime.* scheduling keys; the defaults change nothing (no pinning, no
+// SCHED_FIFO, nice unchanged, no mlockall); out-of-range values are named.
+TEST(Config, RealtimeKeysValidated) {
+  const auto ok = load_config(kDefault);
+  ASSERT_TRUE(ok.is_ok()) << ok.reason();
+  const auto& rt = ok.value().realtime;
+  EXPECT_FALSE(rt.pin_cores);
+  EXPECT_EQ(rt.frontend_core, 1);
+  EXPECT_EQ(rt.backend_core, 2);
+  EXPECT_EQ(rt.loop_core, 3);
+  EXPECT_FALSE(rt.frontend_sched_fifo);
+  EXPECT_EQ(rt.frontend_priority, 50);
+  EXPECT_EQ(rt.backend_nice, 0);
+  EXPECT_EQ(rt.loop_nice, 0);
+  EXPECT_FALSE(rt.lock_memory);
+
+  const std::string base = read_file(kDefault);
+  const auto set =
+      parse_config(base,
+                   overlay("    realtime:\n      pin_cores: true\n      frontend_core: "
+                           "-1\n      backend_core: 0\n      loop_core: 1023\n"
+                           "      frontend_sched_fifo: true\n      frontend_priority: "
+                           "99\n      backend_nice: -20\n      loop_nice: 19\n"
+                           "      lock_memory: true\n"));
+  ASSERT_TRUE(set.is_ok()) << set.reason();
+  EXPECT_TRUE(set.value().realtime.pin_cores);
+  EXPECT_EQ(set.value().realtime.frontend_core, -1);
+  EXPECT_EQ(set.value().realtime.backend_core, 0);
+  EXPECT_EQ(set.value().realtime.loop_core, 1023);
+  EXPECT_TRUE(set.value().realtime.frontend_sched_fifo);
+  EXPECT_EQ(set.value().realtime.frontend_priority, 99);
+  EXPECT_EQ(set.value().realtime.backend_nice, -20);
+  EXPECT_EQ(set.value().realtime.loop_nice, 19);
+  EXPECT_TRUE(set.value().realtime.lock_memory);
+
+  for (const char* bad : {"      frontend_core: -2\n",
+                          "      backend_core: 1024\n",
+                          "      loop_core: -5\n",
+                          "      frontend_priority: 0\n",
+                          "      frontend_priority: 100\n",
+                          "      backend_nice: -21\n",
+                          "      loop_nice: 20\n",
+                          "      frontend_sched_fifo: 3\n"}) {
+    const auto r = parse_config(base, overlay(std::string("    realtime:\n") + bad));
+    ASSERT_FALSE(r.is_ok()) << bad;
+    const std::string key = std::string(bad).substr(6, std::string(bad).find(':') - 6);
+    EXPECT_TRUE(mentions(r.reason(), "realtime." + key)) << r.reason();
+  }
+  // The former `priority` key is gone (frontend_sched_fifo + frontend_priority).
+  const auto old = parse_config(base, overlay("    realtime:\n      priority: 10\n"));
+  ASSERT_FALSE(old.is_ok());
+  EXPECT_TRUE(mentions(old.reason(), "realtime.priority")) << old.reason();
+}
+
 // ADR-026: loop_closure.* loaded (off by default), degree key converted, ranges named.
 TEST(Config, LoopClosureKeys) {
   const auto ok = load_config(kDefault);

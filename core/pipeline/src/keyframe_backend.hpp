@@ -29,6 +29,7 @@
 #include "gnss_fusion.hpp"
 #include "keyframe_policy.hpp"
 #include "keyframe_store.hpp"
+#include "latency_recorder.hpp"
 #include "map_publisher.hpp"
 
 namespace mss::pipeline::detail {
@@ -247,8 +248,13 @@ class KeyframeBackend {
   /// or with CoreTestHooks::frontend_keeps_own_state). Last, it inserts msg.cloud_l into the map
   /// at the keyframe's reference pose before any loop update (the state the front-end continues
   /// from after optimize()), runs the ADR-016 rebuild check (j > 0, optimised; forced by an
-  /// accepted loop) and publishes the map.
+  /// accepted loop) and publishes the map. Its wall time goes to keyframe_latency().
   BackendUpdate add_keyframe(const KeyframeMsg& msg);
+  /// Wall time (ms) of each add_keyframe() (ADR-033 decision 7; on the sequential path it includes
+  /// the loop search, on the backend thread it does not) and of each loop search (LoopDetector::
+  /// detect, on whichever thread runs it). Readable from any thread (LatencyRecorder).
+  [[nodiscard]] const LatencyRecorder& keyframe_latency() const { return keyframe_ms_; }
+  [[nodiscard]] const LatencyRecorder& loop_search_latency() const { return loop_search_ms_; }
   /// VoxelMap::prune around the front-end body position p_w_b (map.prune_period_s, decided by
   /// the front-end), then publishes the map. No allocation.
   void prune_map(const common::Vec3& p_w_b);
@@ -315,6 +321,8 @@ class KeyframeBackend {
   std::size_t graph_snapshot(GraphSnapshot& out) const;
 
  private:
+  // add_keyframe() without the timing.
+  BackendUpdate add_keyframe_impl(const KeyframeMsg& msg);
   // ADR-026: loop search for keyframe j (at t, already optimised and in the store). On an
   // accepted loop: loop factor, optimize() (+ loop_closure.isam_extra_updates), the estimate in
   // `loop_opt`; returns true.
@@ -447,6 +455,9 @@ class KeyframeBackend {
   bool backend_failure_streak_ = false;
   bool defer_publish_ = false;  // ADR-033 backend thread (set_defer_publish)
   BackendCounters counters_;
+  // ADR-033 decision 7: diagnostics only (wall time), never read by the estimation.
+  LatencyRecorder keyframe_ms_;
+  LatencyRecorder loop_search_ms_;
   // Test-only seam (CoreTestHooks); nullptr in production.
   const CoreTestHooks* hooks_ = nullptr;
 

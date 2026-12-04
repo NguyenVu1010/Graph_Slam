@@ -72,6 +72,10 @@ MssNode::MssNode(const rclcpp::NodeOptions& options)
   // deterministic: false: the ADR-033 backend thread (no-op otherwise); flush() in finish() and
   // the Estimator's destructor join it.
   est_->start();
+  // ADR-033 decision 6: the node is built on the thread that then spins the single-threaded
+  // executor (main.cpp), which runs every callback and so run_once(): the front-end thread.
+  // realtime.* defaults change nothing; a setting without the privilege is logged and skipped.
+  est_->apply_frontend_realtime();
   scan_.reserve(cfg.value().realtime.max_points_per_scan);
   gnss_sigma_.sigma_h_m = cfg.value().gnss.sigma_h_m;
   gnss_sigma_.sigma_v_m = cfg.value().gnss.sigma_v_m;

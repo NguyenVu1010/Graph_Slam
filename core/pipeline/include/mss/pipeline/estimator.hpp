@@ -168,6 +168,33 @@ class Estimator {
     double loop_latency_ms_max = 0.0;
     double push_scan_us_p50 = 0.0;  ///< us, median wall time of push_scan()
     double push_scan_us_p95 = 0.0;  ///< us, 95th percentile wall time of push_scan()
+    /// ADR-033 decision 7, per-thread load (wall time from std::chrono::steady_clock, CPU time
+    /// from each thread's CPU clock; diagnostics only, never part of an estimate). Backend: wall
+    /// time of each keyframe the backend handles (graph update, optimize, store, map; on the
+    /// sequential path it also holds the loop search, on the backend thread it does not). Loop:
+    /// wall time of each loop search (candidates, Scan Context, ICP, gates), on whichever thread
+    /// runs it. p50 / p95 nearest-rank over the most recent 4096 samples, max and n over all.
+    double backend_keyframe_ms_p50 = 0.0;
+    double backend_keyframe_ms_p95 = 0.0;
+    double backend_keyframe_ms_max = 0.0;
+    std::uint64_t n_backend_keyframe_samples = 0;
+    double loop_search_ms_p50 = 0.0;
+    double loop_search_ms_p95 = 0.0;
+    double loop_search_ms_max = 0.0;
+    std::uint64_t n_loop_search_samples = 0;
+    /// CPU time (s) of the caller's thread inside run_once() / flush() (the front-end; on the
+    /// sequential path it includes the backend and the loop search), and of the backend and loop
+    /// threads over their lifetime (0 when they never ran). 0 where the OS has no per-thread CPU
+    /// clock. Divided by the run's wall time: the share of one core each thread used. Threads
+    /// that GTSAM / TBB create are not in any of them.
+    double frontend_cpu_s = 0.0;
+    double backend_cpu_s = 0.0;
+    double loop_cpu_s = 0.0;
+    /// ADR-033 decision 6 (realtime.*): scheduling settings applied, and settings that could not
+    /// be (no privilege, no such core, not Linux; each logged once per thread). Both 0 with the
+    /// defaults.
+    std::uint64_t n_realtime_applied = 0;
+    std::uint64_t n_realtime_failures = 0;
   };
 
   /// Builds every module and reserves every buffer: a pool of
@@ -296,7 +323,8 @@ class Estimator {
   /// hands each keyframe's loop search to it (kLoopSlots searches in flight; when all are taken
   /// the search is refused and counted in Stats::n_loop_requests_dropped) and applies the
   /// verified loops it returns (PCM, loop factor) at the next keyframe it handles. If the loop
-  /// thread cannot be created, the backend searches itself.
+  /// thread cannot be created, the backend searches itself. Each new thread first applies its
+  /// realtime.* settings (decision 6, see apply_frontend_realtime()).
   /// Tests: test_estimator_threads (EstimatorThreads.*), Estimator.StartStopAreNoOps.
   void start();
 
@@ -309,6 +337,21 @@ class Estimator {
   /// Tests: EstimatorThreads.StartStopJoinCleanly, StalledBackendDoesNotStallFrontEnd,
   /// StalledLoopThreadDoesNotStallFrontEndOrBackend.
   void stop();
+
+  /// ADR-033 decision 6: applies the front-end's realtime.* settings to the CALLING thread, which
+  /// must be the thread that calls run_once() / flush(): with pin_cores and frontend_core >= 0 it
+  /// pins it to that core; with frontend_sched_fifo it switches it to SCHED_FIFO at
+  /// frontend_priority; with lock_memory it locks the process memory (mlockall, current and
+  /// future pages). The backend and loop threads apply their own settings when start() creates
+  /// them (backend_core / loop_core, backend_nice / loop_nice) and first drop the SCHED_FIFO they
+  /// may inherit from this thread, so the call order with start() does not matter. Other threads
+  /// the app creates on this thread afterwards inherit its core and policy: create them first.
+  /// Works in both modes (pinning and FIFO do not change a deterministic result). Call once, at
+  /// start-up. Linux only; a setting that cannot be applied (no CAP_SYS_NICE / rtprio / memlock
+  /// limit, a core outside the cpuset, another OS) logs one warning and counts in
+  /// Stats::n_realtime_failures, the run goes on. With the defaults: no-op. Never throws.
+  /// Tests: EstimatorThreads.RealtimeSettingsAppliedOrCounted, Config.RealtimeKeysValidated.
+  void apply_frontend_realtime();
 
   /// Snapshot of the counters. push_scan percentiles come from a fixed ring holding the
   /// most recent 4096 push_scan() durations measured with std::chrono::steady_clock (wall time,
