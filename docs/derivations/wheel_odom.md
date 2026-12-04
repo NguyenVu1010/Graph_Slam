@@ -5,6 +5,7 @@ Implemented in `core/odom/src/wheel_integrator.cpp` (`mss::odom::WheelIntegrator
 `docs/conventions.md` and `docs/derivations/lie_conventions.md`: `T_a_b` maps points from
 `b` to `a`, right perturbation `T <- T * Exp(xi)`, SE(3) tangent `xi = [rho, phi]`.
 Tests: O-01 and O-02 of `docs/Test_CI_CD.md` plus the unit/component tests in section 6.
+Section 7 is the odometry/LiDAR consistency gate (ADR-035).
 
 ## 1. Model
 
@@ -160,3 +161,44 @@ The translation part of `T_w_b` does not enter the residual (zero columns).
 | Section 4 `r`, `J_r_xi_i`, `J_r_xi_j`, `Q` series | `OdomResidual.O01_ConsistentMotionZeroResidual`, `OdomResidual.O01_JacobiansMatchNumerical` |
 | Section 5 `r_nh`, `J_rnh_xi`, `J_rnh_v` | `OdomResidual.O02_ResidualProportionalToLateralVelocity`, `OdomResidual.O02_JacobiansMatchNumerical` |
 | End to end | `OdomComponent.KeyframeChainOnSyntheticTrajectory`, `OdomComponent.InjectedLateralSlipShowsInResidual` |
+| Section 7 gate | `OdomGate.*` (unit), `WheelRobust.SlipGateKeepsAteOfCleanRun` (component) |
+
+## 7. Odometry/LiDAR consistency gate (ADR-035)
+
+Implemented in `core/odom/src/odom_gate.cpp` (`mss/odom/odom_gate.hpp`), called by the
+pipeline front end for each in-time wheel delta when `wheel_odom.gate_enabled`.
+
+Residual, between the wheel delta `Z = T_b0_b1` and the LiDAR relative motion `L = T_bi_bj`
+of the same keyframe pair (both in `b`):
+
+    r = Log(Z^-1 L)                                                    ([rho, phi], m / rad)
+
+With `Z = Z^ Exp(e_z)`, `L = L^ Exp(e_l)` and `E = Z^-1 L`:
+`Z^-1 L = E^ Exp(-Ad(E^-1) e_z) Exp(e_l)`, so to first order (`r^` small, `Jr^-1(r^) ~ I`)
+
+    r ~ r^ + e_l - Ad(E^-1) e_z,     S_b = Sigma_lidar + Ad(E^-1) Sigma_odom Ad(E^-1)^T.
+
+`Sigma_odom` is singular out of the plane of the odometry frame `o` (section 3), so the
+residual and `S` move to `o` (`r_o = Ad(T_b_o^-1) r`, `S_o = Ad(T_b_o^-1) S_b Ad(T_b_o^-1)^T`,
+section 2) and only `[rho_x, rho_y, phi_z]` is kept: 3 DoF.
+
+The wheel delta spans the nearest wheel sample times, not the keyframe times. With
+`dt = |t0 - t_i| + |t1 - t_j|` and the delta's mean planar speed `v` and yaw rate `omega`,
+`(v dt)^2` is added to the x and y variances and `(omega dt)^2` to the yaw variance.
+
+    chi2 = r_o^T S_o^-1 r_o  >  wheel_odom.gate_chi2   ->  the delta is not added.
+
+No check (the factor is added as before) when `S_o` is not positive definite, an input is not
+finite, or the keyframe's LiDAR has a degenerate direction (`degeneracy.enabled`): the gate
+needs a LiDAR that observes the motion, and a degenerate LiDAR is where the wheel factor is
+needed most.
+
+Box world (LiDAR + wheel, GNSS off, `WheelRobust.SlipGateKeepsAteOfCleanRun`), wheel speed
+over-reading by 0.5 m/s (2x) from 9 s to 13 s:
+
+| Run | ATE (m) | Odom factors | Gated |
+| --- | --- | --- | --- |
+| no slip, gate off | 0.0054 | 22 | 0 |
+| no slip, gate on | 0.0054 | 22 | 0 |
+| slip, gate off | 0.7234 | 20 | 0 |
+| slip, gate on | 0.0052 | 15 | 7 |

@@ -80,6 +80,9 @@ class Estimator {
                                                    ///< rotation (|phi_k| > |rho_k|)
     std::uint64_t n_gnss_factors = 0;              ///< GNSS factors added to the graph
     std::uint64_t n_odom_factors = 0;              ///< wheel-odometry factors added to the graph
+    /// ADR-035 (wheel_odom.gate_enabled): wheel deltas not added because they disagree with the
+    /// LiDAR relative motion of the same keyframe pair beyond wheel_odom.gate_chi2 (wheel slip).
+    std::uint64_t n_odom_gated = 0;
     std::uint64_t n_gnss_late = 0;           ///< GNSS fixes older than the last processed scan
     std::uint64_t n_gnss_ring_overflow = 0;  ///< GNSS fixes dropped: waiting-for-IMU ring full
     std::uint64_t n_gnss_unfused_eof = 0;    ///< GNSS fixes after the last IMU sample at flush()

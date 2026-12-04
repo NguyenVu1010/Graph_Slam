@@ -714,6 +714,20 @@ TEST(Config, GnssFrameVariableKeys) {
       << pos.reason();
 }
 
+// Wheel-odometry robustness keys (ADR-035 gate): off by default, threshold > 0.
+TEST(Config, WheelRobustKeys) {
+  const auto cfg = load_config(kDefault);
+  ASSERT_TRUE(cfg.is_ok()) << cfg.reason();
+  const auto& w = cfg.value().wheel_odom;
+  EXPECT_FALSE(w.gate_enabled);
+  EXPECT_DOUBLE_EQ(w.gate_chi2, 16.266);
+  const std::string base = read_file(kDefault);
+  const auto bad_chi2 = parse_config(base, overlay("    wheel_odom:\n      gate_chi2: 0\n"));
+  ASSERT_FALSE(bad_chi2.is_ok());
+  EXPECT_TRUE(mentions(bad_chi2.reason(), "wheel_odom.gate_chi2: must be > 0 (got 0)"))
+      << bad_chi2.reason();
+}
+
 TEST(Config, AllErrorsReported) {
   std::string text = replace_once(read_file(kDefault), "      rate_hz: 200.0\n", "");
   text = replace_once(text, "sigma_h_m: 1.5", "sigma_h_m: -1.5");

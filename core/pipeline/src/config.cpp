@@ -521,6 +521,8 @@ Config read_config(Reader& r) {
   r.field("wheel_odom.speed_sigma_mps", c.wheel_odom.speed_sigma_mps, Range::kNonNegative);
   r.field(
       "wheel_odom.yaw_rate_sigma_radps", c.wheel_odom.yaw_rate_sigma_radps, Range::kNonNegative);
+  r.field("wheel_odom.gate_enabled", c.wheel_odom.gate_enabled);
+  r.field("wheel_odom.gate_chi2", c.wheel_odom.gate_chi2, Range::kPositive);
 
   r.field("lidar.range_sigma_m", c.lidar.range_sigma_m, Range::kNonNegative);
 

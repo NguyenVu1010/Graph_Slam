@@ -394,6 +394,15 @@ direction of the GNSS track against the body heading instead of fitting front-en
   `gnss.align_yaw_path_min_turn_deg` sends gentle turns to the path of the odometry frame.
 - `gnss.align_yaw_sigma_frontend_cov` (off): `GnssAligner`'s yaw sigma also counts the
   front-end position covariance (`docs/derivations/gnss.md` section 4.1).
+
+Wheel-odometry robustness (`docs/derivations/wheel_odom.md` section 7), each off by default:
+
+- `wheel_odom.gate_enabled` (ADR-035): each wheel delta is checked against the LiDAR relative
+  motion of the same keyframe pair (planar x, y, yaw, 3 DoF chi-square against
+  `wheel_odom.gate_chi2`, 16.266); a delta that fails is not added (`Stats::n_odom_gated`).
+  Not run when the LiDAR has a degenerate direction. Box world with 4 s of wheel slip at 2x
+  speed: ATE 0.72 m off, 0.005 m on (0.005 m without slip).
+
 `gnss.enabled` is off in `config/default.yaml` until multipath and outage are evaluated; the
 sim scenarios turn it on by overlay. `backend.gnss_frame_variable` (ADR-019, default on)
 estimates `T_e_w` as one graph variable shared by all GNSS factors, with a prior from

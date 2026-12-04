@@ -256,6 +256,13 @@ mss_node:
       track_m: 0.40            # wheel separation, m
       speed_sigma_mps: 0.02    # wheel speed sigma, m/s
       yaw_rate_sigma_radps: 0.02  # per-sample yaw-rate sigma, rad/s
+      # ADR-035: chi-square check of each wheel delta against the LiDAR relative motion of the
+      # same keyframe pair (planar x, y, yaw of the odometry frame, 3 DoF; the keyframe-time
+      # mismatch of the delta widens it); a delta above gate_chi2 is not added (wheel slip;
+      # counted in Stats::n_odom_gated). Not run when the LiDAR has a degenerate direction.
+      # Box world with 4 s of slip at 2x speed: see docs/derivations/wheel_odom.md section 7.
+      gate_enabled: false
+      gate_chi2: 16.266        # chi-square threshold, 3 DoF (> 0); 16.266 = 0.999 quantile
     lidar:
       range_sigma_m: 0.03  # range noise sigma, m
 
