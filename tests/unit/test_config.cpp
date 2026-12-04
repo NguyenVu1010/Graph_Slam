@@ -714,13 +714,15 @@ TEST(Config, GnssFrameVariableKeys) {
       << pos.reason();
 }
 
-// Wheel-odometry robustness keys (ADR-035 gate): off by default, threshold > 0.
+// Wheel-odometry robustness keys (ADR-035 gate, odometer at the fix time): off by default,
+// threshold > 0.
 TEST(Config, WheelRobustKeys) {
   const auto cfg = load_config(kDefault);
   ASSERT_TRUE(cfg.is_ok()) << cfg.reason();
   const auto& w = cfg.value().wheel_odom;
   EXPECT_FALSE(w.gate_enabled);
   EXPECT_DOUBLE_EQ(w.gate_chi2, 16.266);
+  EXPECT_FALSE(cfg.value().gnss.align_yaw_wheel_at_fix_time);  // gnss.md section 5.4
   const std::string base = read_file(kDefault);
   const auto bad_chi2 = parse_config(base, overlay("    wheel_odom:\n      gate_chi2: 0\n"));
   ASSERT_FALSE(bad_chi2.is_ok());

@@ -935,3 +935,37 @@ probe; study section 18.7):
   backlog G7 (also for a zero-velocity factor), a design that needs an ADR, and it depends on the
   owner's decision S5 (level start). The simulator has no drive vibration, the usual rest cue
   of real robots, so its false-still rate cannot be measured here either.
+
+### 5.4 Odometer reading at the fix time
+
+`gnss.align_yaw_wheel_at_fix_time` (default off). The pipeline gives the track-yaw aligner the
+signed wheel odometer `D` (trapezoid of the wheel speed, `WheelOdometer`) at a fix only when a
+wheel sample arrived since the previous fix. Off, the reading is `D(t_last)`, at the last wheel
+sample. The step between two fixes is then the travel between two sample times, not between
+the fix times: off by `v (t_fix - t_last)` at each end, which varies with the phase of the
+wheel samples against the fixes. On, the reading is taken at the fix time `t`:
+
+- `t >= t_last`: `D(t_last) + v_last min(t - t_last, T_nom)`, with `T_nom` the nominal wheel
+  period (section 5.3). A silent driver is not extrapolated beyond one period.
+- `t_prev < t < t_last` (the fix waited for the IMU while a later sample arrived): the trapezoid
+  of the linearly interpolated speed, `D(t_prev) + (v_prev + v(t)) / 2 (t - t_prev)`, which
+  meets `D(t_last)` at `t_last`.
+- `t <= t_prev`: `D(t_prev)`.
+
+At constant speed the reading equals the distance driven at the fix time.
+
+Box world (`WheelRobust.OdometerAtFixTime*`), wheel at 2 Hz, GNSS at 5 Hz, 25 s of cruise, the
+track-yaw aligner. A reading is given at the first fix after each sample, 0 or 0.1 s later:
+
+| GNSS noise and floor | Flag | Max reading error | `n_gnss_wheel_mismatch` | Yaw sigma at alignment |
+| --- | --- | --- | --- | --- |
+| 0.5 m, default drift | off | 0.050 m | 0 | 4.58 deg (error 2.15 deg) |
+| 0.5 m, default drift | on | 0.000 m | 0 | 4.58 deg (error 2.15 deg) |
+| 0.02 m, no drift | off | 0.050 m | 1 | 0.07 deg (error 0.13 deg) |
+| 0.02 m, no drift | on | 0.000 m | 1 | 0.07 deg (error 0.13 deg) |
+
+The reading error goes from `v x 0.1 s` to zero, but the mismatch count and the yaw sigma do not
+change. A reading is only given at the first fix after a sample, so the lag is at most one fix
+period. That is small against the wheel/GNSS tolerance (`align_yaw_reverse_nsigma` sigmas plus
+`align_yaw_wheel_slip_frac` of the travel). The yaw does not use the wheel travel magnitude on
+segments that pass the turn gate. The flag stays off.

@@ -97,6 +97,11 @@ struct GnssConfig {
   // by the larger end speed x that excess, which the pipeline sums and passes to the aligner to
   // widen the wheel/GNSS consistency tolerance (+inf: never) (> 1).
   double align_yaw_wheel_gap_periods = std::numeric_limits<double>::infinity();
+  // gnss.md section 5.4: the pipeline reads the wheel odometer at the fix time (the last sample's
+  // reading advanced by its speed, or interpolated inside the last sample interval) instead of at
+  // the last wheel sample. false: at the last sample (previous behaviour). Used by the pipeline
+  // only.
+  bool align_yaw_wheel_at_fix_time = false;
   // m^2/s, per-axis variance rate of the coloured GNSS position error (a random walk: drift d per
   // fix at rate f gives d^2 f). A segment whose chunk centres are dt apart adds rate x dt to the
   // numerator of the yaw variance, so a slow track waits for enough displacement instead of

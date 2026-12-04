@@ -1,8 +1,13 @@
 // Wheel-odometry robustness on the synthetic box world (known trajectory), each item with its
 // flag off (previous behaviour) and on:
 //  - ADR-035 wheel_odom.gate_enabled: wheel slip (the speed over-reads for a few seconds).
+//  - gnss.align_yaw_wheel_at_fix_time (gnss.md section 5.4): a slow wheel rate whose samples
+//    fall at a varying phase of the GNSS fixes.
+#include <algorithm>
+#include <cmath>
 #include <cstdint>
 #include <cstdio>
+#include <limits>
 #include <string>
 
 #include <gtest/gtest.h>
@@ -73,6 +78,125 @@ TEST(WheelRobust, SlipGateKeepsAteOfCleanRun) {
   EXPECT_EQ(clean_on.e.ate_m, clean_off.e.ate_m);  // nothing gated: the same graph
   EXPECT_LT(slip_on.e.ate_m, slip_off.e.ate_m);
   EXPECT_LT(slip_on.e.ate_m, 1.5 * clean_off.e.ate_m);
+}
+
+// The first track-yaw alignment's predicted yaw sigma and its T_e_w, and the odometer reading
+// error at each fix against the true distance driven (box_path), relative to the first reading:
+// max |error| over the fixes of the cruise (constant speed, from one second after the ramp).
+class FixObserver : public detail::CoreObserver {
+ public:
+  explicit FixObserver(const BoxWorldParams& p) : p_(p) {}
+  void on_alignment(Timestamp /*t*/,
+                    const common::Pose& T_e_w,
+                    double yaw_sigma_rad,
+                    const gnss::GnssTrackYawAligner& /*track*/) override {
+    if (n_alignments_++ == 0) {
+      sigma_rad_ = yaw_sigma_rad;
+      T_e_w_ = T_e_w;
+    }
+  }
+  void on_track_readings(Timestamp t, const gnss::TrackYawReadings& readings) override {
+    if (std::isnan(readings.wheel_odometer_m)) {
+      return;
+    }
+    const double s_m = test::box_path(p_, t).s_m;
+    if (!have_ref_) {
+      have_ref_ = true;
+      ref_reading_m_ = readings.wheel_odometer_m;
+      ref_s_m_ = s_m;
+      return;
+    }
+    const double tau_s = static_cast<double>(t.ns - p_.t0_ns) * 1e-9 - p_.static_s - p_.ramp_s;
+    if (tau_s > 1.0) {
+      const double err_m = (readings.wheel_odometer_m - ref_reading_m_) - (s_m - ref_s_m_);
+      max_err_m_ = std::max(max_err_m_, std::abs(err_m));
+      ++n_readings_;
+    }
+  }
+  BoxWorldParams p_;
+  int n_alignments_ = 0;
+  double sigma_rad_ = std::numeric_limits<double>::quiet_NaN();
+  common::Pose T_e_w_;
+  bool have_ref_ = false;
+  double ref_reading_m_ = 0.0;
+  double ref_s_m_ = 0.0;
+  double max_err_m_ = 0.0;
+  int n_readings_ = 0;
+};
+
+// gnss.md section 5.4. Box world with GNSS (5 Hz) and the track-yaw aligner, wheel at 2 Hz. A fix
+// gets a reading only when a wheel sample arrived since the previous fix, so the readings go to
+// the fixes 0 or 0.1 s after a sample: at the last sample the reading lags the fix by up to
+// 0.05 m at 0.5 m/s, varying from chunk to chunk. `sigma_m`: GNSS white noise, also the
+// fix-variance floor; `drift`: the default drift rate, else none. Known answer: with the flag the
+// reading at each fix is the distance driven (constant speed, against the first reading),
+// without it the error reaches 0.5 m/s x 0.1 s; never more mismatching chunks with the flag.
+void odometer_at_fix_time_case(double sigma_m, bool drift, const fs::path& dir) {
+  BoxWorldParams p;
+  p.wheel_rate_hz = 2.0;
+  p.gnss_sigma_m = sigma_m;
+  p.motion_s = 25.0;
+  ASSERT_TRUE(test::write_box_dataset(dir / "data", p).is_ok());
+  const common::Pose T_true = test::box_T_e_w(p);
+  char floor_keys[160];
+  std::snprintf(floor_keys,
+                sizeof(floor_keys),
+                "      align_yaw_min_var_m2: %.17g\n%s",
+                sigma_m * sigma_m,
+                drift ? "" : "      align_yaw_drift_var_m2_per_s: 1.0e-9\n");
+  std::uint64_t mismatch[2] = {0, 0};
+  for (const bool on : {false, true}) {
+    std::string keys = std::string("      align_yaw_from_track: true\n") + floor_keys;
+    if (on) {
+      keys += "      align_yaw_wheel_at_fix_time: true\n";
+    }
+    FixObserver obs(p);
+    detail::CoreTestHooks hooks;
+    hooks.observer = &obs;
+    WheelRun r;
+    {
+      const HooksScope scope(&hooks);
+      r = run_case(p, true, dir / "data", dir / (on ? "on" : "off"), "", keys);
+    }
+    mismatch[on ? 1 : 0] = r.stats.n_gnss_wheel_mismatch;
+    const common::Mat3 dR = T_true.R.transpose() * obs.T_e_w_.R;
+    const double err_deg = std::abs(std::atan2(dR(1, 0), dR(0, 0))) * kRadToDeg;
+    std::printf(
+        "[ odometer at fix time ] gnss %.2f m drift %d flag %-3s: %llu wheel mismatches, %d "
+        "alignments, first yaw sigma %.2f deg (error %.2f deg), ATE %.4f m, max reading error "
+        "%.3f m over %d fixes\n",
+        sigma_m,
+        drift ? 1 : 0,
+        on ? "on" : "off",
+        static_cast<unsigned long long>(r.stats.n_gnss_wheel_mismatch),
+        obs.n_alignments_,
+        obs.sigma_rad_ * kRadToDeg,
+        err_deg,
+        r.e.ate_m,
+        obs.max_err_m_,
+        obs.n_readings_);
+    ASSERT_GT(obs.n_readings_, 20);
+    if (on) {
+      EXPECT_LT(obs.max_err_m_, 1e-6);
+    } else {
+      EXPECT_NEAR(obs.max_err_m_, 0.05, 1e-6);
+    }
+  }
+  EXPECT_LE(mismatch[1], mismatch[0]);
+}
+
+TEST(WheelRobust, OdometerAtFixTimeDefaultNoise) {
+  if (!kWithGtsam) {
+    GTEST_SKIP() << "the front end follows the backend; measured with GTSAM";
+  }
+  odometer_at_fix_time_case(0.5, true, test_dir());
+}
+
+TEST(WheelRobust, OdometerAtFixTimeLowNoise) {
+  if (!kWithGtsam) {
+    GTEST_SKIP() << "the front end follows the backend; measured with GTSAM";
+  }
+  odometer_at_fix_time_case(0.02, false, test_dir());
 }
 
 }  // namespace

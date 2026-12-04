@@ -402,6 +402,10 @@ Wheel-odometry robustness (`docs/derivations/wheel_odom.md` section 7), each off
   `wheel_odom.gate_chi2`, 16.266); a delta that fails is not added (`Stats::n_odom_gated`).
   Not run when the LiDAR has a degenerate direction. Box world with 4 s of wheel slip at 2x
   speed: ATE 0.72 m off, 0.005 m on (0.005 m without slip).
+- `gnss.align_yaw_wheel_at_fix_time` (`docs/derivations/gnss.md` section 5.4): the track-yaw
+  aligner gets the wheel odometer at the fix time instead of at the last wheel sample. With a
+  2 Hz wheel the reading error drops from 0.05 m to 0; `Stats::n_gnss_wheel_mismatch` and the
+  yaw sigma at alignment do not change in the box world.
 
 `gnss.enabled` is off in `config/default.yaml` until multipath and outage are evaluated; the
 sim scenarios turn it on by overlay. `backend.gnss_frame_variable` (ADR-019, default on)

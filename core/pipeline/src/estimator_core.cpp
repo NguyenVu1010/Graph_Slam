@@ -249,7 +249,11 @@ void EstimatorCore::fuse_gnss(const common::GnssMeasurement& m) {
   gnss::TrackYawReadings& readings = msg.readings;
   if (cfg_.wheel_odom.enabled && odometer_.has_reading() && have_fix_odometer_t_ &&
       odometer_.last_t().ns > last_fix_odometer_t_.ns) {
-    readings.wheel_odometer_m = odometer_.reading_m();
+    // gnss.md section 5.4: at the fix time (the last speed held up to it, or interpolated inside
+    // the last sample interval) rather than at the last sample, so the step between two fixes is
+    // the travel between their times whatever the wheel-sample phase.
+    readings.wheel_odometer_m =
+        cfg_.gnss.align_yaw_wheel_at_fix_time ? odometer_.reading_at(m.t) : odometer_.reading_m();
   }
   have_fix_odometer_t_ = true;
   last_fix_odometer_t_ = m.t;
