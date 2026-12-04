@@ -867,3 +867,36 @@ TEST(GnssTrackYawHardening, ReadingsOverloadMatchesPositional) {
 }
 
 }  // namespace
+
+namespace {
+
+// ADR-036: the streak of mismatching wheel/GNSS checks. Noise-free straight drive at 0.1 m per
+// fix; the odometer reads 2x for the first 50 fixes (5 chunks), then 1x. Every check while it
+// over-reads is a mismatch, so the streak equals the mismatch count there; the first check that
+// agrees after the scale is right again resets it to 0, and the count stays.
+TEST(GnssTrackYawHardening, WheelMismatchStreakCountsAndResets) {
+  GnssConfig c = cfg_gap();
+  c.align_yaw_min_var_m2 = 1e-6;
+  GnssTrackYawAligner a(c);
+  int max_streak = 0;
+  int mismatches_at_switch = -1;
+  for (int k = 0; k < 120; ++k) {
+    const Pose b = yaw_pose(0.0, Vec3(0.1 * k, 0.0, 0.0));
+    TrackYawReadings in;
+    in.wheel_odometer_m = k < 50 ? 0.2 * k : 0.2 * 49 + 0.1 * (k - 49);
+    in.wheel_gap_bound_m = 0.0;
+    in.heading_variation_rad = 0.0;
+    (void)a.update(kTew * (b * kPbg), Mat3::Identity() * 1e-6, b, kPbg, in);
+    if (k == 49) {
+      mismatches_at_switch = a.n_wheel_mismatches();
+      EXPECT_EQ(a.wheel_mismatch_streak(), a.n_wheel_mismatches());
+    }
+    max_streak = std::max(max_streak, a.wheel_mismatch_streak());
+  }
+  EXPECT_GE(mismatches_at_switch, 3);
+  EXPECT_GE(max_streak, mismatches_at_switch);
+  EXPECT_EQ(a.wheel_mismatch_streak(), 0);
+  EXPECT_GE(a.n_wheel_mismatches(), mismatches_at_switch);
+}
+
+}  // namespace

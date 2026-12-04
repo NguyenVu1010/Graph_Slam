@@ -408,6 +408,9 @@ Estimator::Stats Estimator::stats() const {
   out.n_degenerate_rot_keyframes = c.n_degenerate_rot_keyframes;
   out.n_gnss_factors = c.n_gnss_factors;
   out.n_odom_factors = c.n_odom_factors;
+  out.n_odom_gated = c.n_odom_gated;
+  out.n_wheel_auto_disabled = c.n_wheel_auto_disabled;
+  out.n_odom_dropped_disabled = c.n_odom_dropped_disabled;
   out.n_gnss_late = c.n_gnss_late;
   out.n_gnss_ring_overflow = c.n_gnss_ring_overflow;
   out.n_gnss_unfused_eof = c.n_gnss_unfused_eof;

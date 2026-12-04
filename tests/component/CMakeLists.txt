@@ -68,3 +68,10 @@ mss_add_test(test_estimator_threads test_estimator_threads.cpp)
 target_include_directories(test_estimator_threads PRIVATE ${CMAKE_SOURCE_DIR}/core/pipeline/src)
 target_compile_definitions(test_estimator_threads PRIVATE
   MSS_TEST_WITH_GTSAM=$<BOOL:${MSS_WITH_GTSAM}>)
+
+# pipeline: wheel-odometry robustness on the box world (ADR-035 slip gate, odometer at the fix
+# time, ADR-036 auto-disable), each flag off and on.
+mss_add_test(test_wheel_robust_component test_wheel_robust_component.cpp)
+target_include_directories(test_wheel_robust_component PRIVATE ${CMAKE_SOURCE_DIR}/core/pipeline/src)
+target_compile_definitions(test_wheel_robust_component PRIVATE
+  MSS_TEST_WITH_GTSAM=$<BOOL:${MSS_WITH_GTSAM}>)

@@ -37,6 +37,10 @@ class WheelOdometer {
       return false;
     }
     const double dt_s = common::seconds_between(last_t_, t);
+    have_prev_ = true;
+    prev_t_ = last_t_;
+    prev_v_mps_ = last_v_mps_;
+    prev_reading_m_ = reading_m_;
     reading_m_ += 0.5 * (last_v_mps_ + v_mps) * dt_s;
     const bool gap = n_regular_ > 0 && dt_s > gap_periods_ * nominal_s_;
     if (gap) {
@@ -55,6 +59,31 @@ class WheelOdometer {
   [[nodiscard]] common::Timestamp last_t() const { return last_t_; }
   /// m, signed travel since the first sample.
   [[nodiscard]] double reading_m() const { return reading_m_; }
+  /// gnss.md section 5.4 (gnss.align_yaw_wheel_at_fix_time): m, the reading at `t` instead of at
+  /// the last sample. Inside the last interval (previous sample, last sample] it is the trapezoid
+  /// of the linearly interpolated speed up to `t`, so it meets reading_m() at the last sample.
+  /// After the last sample the last speed is held for at most one nominal period (a silent driver
+  /// is not extrapolated further). Before the previous sample: the previous sample's reading. No
+  /// sample yet: 0.
+  [[nodiscard]] double reading_at(common::Timestamp t) const {
+    if (!have_) {
+      return reading_m_;
+    }
+    if (t.ns >= last_t_.ns) {
+      const double dt_s = std::min(common::seconds_between(last_t_, t), nominal_s_);
+      return reading_m_ + last_v_mps_ * dt_s;
+    }
+    if (!have_prev_) {
+      return reading_m_;
+    }
+    if (t.ns <= prev_t_.ns) {
+      return prev_reading_m_;
+    }
+    const double span_s = common::seconds_between(prev_t_, last_t_);
+    const double a_s = common::seconds_between(prev_t_, t);
+    const double v_t_mps = prev_v_mps_ + (last_v_mps_ - prev_v_mps_) * (a_s / span_s);
+    return prev_reading_m_ + 0.5 * (prev_v_mps_ + v_t_mps) * a_s;
+  }
   /// m, sum of the interpolation bounds of the gaps so far.
   [[nodiscard]] double gap_bound_m() const { return gap_bound_m_; }
   /// s, mean of the regular intervals (0 before the second sample).
@@ -67,6 +96,11 @@ class WheelOdometer {
   common::Timestamp last_t_{};
   double last_v_mps_ = 0.0;
   double reading_m_ = 0.0;
+  // The sample before the last one and the reading there (reading_at() inside the last interval).
+  bool have_prev_ = false;
+  common::Timestamp prev_t_{};
+  double prev_v_mps_ = 0.0;
+  double prev_reading_m_ = 0.0;
   double gap_bound_m_ = 0.0;
   double nominal_s_ = 0.0;
   std::uint64_t n_regular_ = 0;

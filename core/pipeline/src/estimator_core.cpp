@@ -13,6 +13,7 @@
 #include "mss/common/logger.hpp"
 #include "mss/common/span.hpp"
 #include "mss/degeneracy/degeneracy.hpp"
+#include "mss/odom/odom_gate.hpp"
 
 #include "frames.hpp"
 #include "gravity_rest.hpp"
@@ -248,7 +249,11 @@ void EstimatorCore::fuse_gnss(const common::GnssMeasurement& m) {
   gnss::TrackYawReadings& readings = msg.readings;
   if (cfg_.wheel_odom.enabled && odometer_.has_reading() && have_fix_odometer_t_ &&
       odometer_.last_t().ns > last_fix_odometer_t_.ns) {
-    readings.wheel_odometer_m = odometer_.reading_m();
+    // gnss.md section 5.4: at the fix time (the last speed held up to it, or interpolated inside
+    // the last sample interval) rather than at the last sample, so the step between two fixes is
+    // the travel between their times whatever the wheel-sample phase.
+    readings.wheel_odometer_m =
+        cfg_.gnss.align_yaw_wheel_at_fix_time ? odometer_.reading_at(m.t) : odometer_.reading_m();
   }
   have_fix_odometer_t_ = true;
   last_fix_odometer_t_ = m.t;
@@ -548,6 +553,33 @@ void EstimatorCore::first_keyframe(common::Timestamp t, const common::NavState& 
   latest_.keyframe_id = id;
 }
 
+bool EstimatorCore::odom_gated(const common::OdomDelta& d,
+                               common::Timestamp t_i,
+                               common::Timestamp t_j,
+                               const KeyframeMsg& msg,
+                               bool lidar_degenerate) {
+  // ADR-035: the wheel delta against the LiDAR relative motion of the same keyframe pair. A
+  // LiDAR with a flagged (degenerate) direction does not observe the motion: no check, the wheel
+  // factor is what bridges it.
+  if (!cfg_.wheel_odom.gate_enabled || lidar_degenerate) {
+    return false;
+  }
+  const double offset_s =
+      std::abs(common::seconds_between(t_i, d.t0)) + std::abs(common::seconds_between(t_j, d.t1));
+  const odom::OdomGateResult g =
+      odom::odom_lidar_chi2(d, msg.T_bi_bj, msg.lidar_cov, cfg_.frames.T_b_o, offset_s);
+  if (!g.evaluated || !(g.chi2 > cfg_.wheel_odom.gate_chi2)) {
+    return false;
+  }
+  if (!odom_gate_logged_) {
+    common::log_warn(
+        "wheel delta disagrees with the LiDAR motion (wheel slip?), factor dropped; see "
+        "Stats::n_odom_gated");
+    odom_gate_logged_ = true;
+  }
+  return true;
+}
+
 void EstimatorCore::add_keyframe(common::Timestamp t,
                                  const common::MatchResult& match,
                                  const common::PoseCovariance& cov_b,
@@ -565,11 +597,11 @@ void EstimatorCore::add_keyframe(common::Timestamp t,
   if (observer() != nullptr) {
     observer()->on_lidar_factor(last_kf_t_, t, msg.T_bi_bj, msg.lidar_cov);
   }
+  bool any_flagged = false;  // a LiDAR direction flagged degenerate (degeneracy.enabled)
   if (cfg_.degeneracy.enabled) {
     const common::DegeneracyReport report_l = degeneracy::analyze(match.H, cfg_.degeneracy);
     msg.lidar_degeneracy_b = degeneracy_in_body(report_l, T_b_l_);
     msg.has_degeneracy = true;
-    bool any_flagged = false;
     bool rot_flagged = false;
     for (int k = 0; k < 6; ++k) {
       if (report_l.degenerate[static_cast<std::size_t>(k)]) {
@@ -585,9 +617,13 @@ void EstimatorCore::add_keyframe(common::Timestamp t,
   const common::OdomDelta d = wheel_.take_delta();
   if (cfg_.wheel_odom.enabled) {
     if (d.t1 > d.t0 && odom_delta_in_time(d, last_kf_t_, t, wheel_period_ns_)) {
-      msg.odom = d;
-      msg.has_odom = true;
-      ++counters_.n_odom_factors;
+      if (odom_gated(d, last_kf_t_, t, msg, any_flagged)) {
+        ++counters_.n_odom_gated;
+      } else {
+        msg.odom = d;
+        msg.has_odom = true;
+        ++counters_.n_odom_factors;
+      }
     } else {
       ++counters_.n_odom_rejected;
       common::log_warn("wheel delta does not match the keyframe times, factor dropped");
@@ -1016,6 +1052,10 @@ CoreCounters EstimatorCore::counters() const {
   c.n_gnss_rejected = b.n_gnss_rejected;
   c.n_gnss_realign = b.n_gnss_realign;
   c.n_gnss_wheel_mismatch = b.n_gnss_wheel_mismatch;
+  // ADR-036: the backend drops the wheel factors the front end sent after the switch-off.
+  c.n_wheel_auto_disabled = b.n_wheel_auto_disabled;
+  c.n_odom_dropped_disabled = b.n_odom_dropped_disabled;
+  c.n_odom_factors -= b.n_odom_dropped_disabled;
   c.n_gnss_frontend_wheel_disagree = b.n_gnss_frontend_wheel_disagree;
   c.n_gnss_prealign_attached = b.n_gnss_prealign_attached;
   c.n_gnss_prealign_static = b.n_gnss_prealign_static;

@@ -394,6 +394,25 @@ direction of the GNSS track against the body heading instead of fitting front-en
   `gnss.align_yaw_path_min_turn_deg` sends gentle turns to the path of the odometry frame.
 - `gnss.align_yaw_sigma_frontend_cov` (off): `GnssAligner`'s yaw sigma also counts the
   front-end position covariance (`docs/derivations/gnss.md` section 4.1).
+
+Wheel-odometry robustness (`docs/derivations/wheel_odom.md` section 7), each off by default:
+
+- `wheel_odom.gate_enabled` (ADR-035): each wheel delta is checked against the LiDAR relative
+  motion of the same keyframe pair (planar x, y, yaw, 3 DoF chi-square against
+  `wheel_odom.gate_chi2`, 16.266); a delta that fails is not added (`Stats::n_odom_gated`).
+  Not run when the LiDAR has a degenerate direction. Box world with 4 s of wheel slip at 2x
+  speed: ATE 0.72 m off, 0.005 m on (0.005 m without slip).
+- `gnss.align_yaw_wheel_at_fix_time` (`docs/derivations/gnss.md` section 5.4): the track-yaw
+  aligner gets the wheel odometer at the fix time instead of at the last wheel sample. With a
+  2 Hz wheel the reading error drops from 0.05 m to 0; `Stats::n_gnss_wheel_mismatch` and the
+  yaw sigma at alignment do not change in the box world.
+- `wheel_odom.auto_disable_mismatch_chunks` (ADR-036, 0 = never): after that many chunks in a
+  row at which the track-yaw aligner (`gnss.align_yaw_from_track`) finds the GNSS track and the
+  wheel travel in disagreement, the wheel is switched off for the rest of the run: no more wheel
+  factors (`Stats::n_odom_dropped_disabled`), no wheel readings to the aligner, one warning,
+  `Stats::n_wheel_auto_disabled`. Box world with a 2x odometer scale and 3 chunks: ATE 2.94 m
+  off, 2.48 m on (max yaw error 108 deg -> 15 deg; GNSS aligns instead of never).
+
 `gnss.enabled` is off in `config/default.yaml` until multipath and outage are evaluated; the
 sim scenarios turn it on by overlay. `backend.gnss_frame_variable` (ADR-019, default on)
 estimates `T_e_w` as one graph variable shared by all GNSS factors, with a prior from

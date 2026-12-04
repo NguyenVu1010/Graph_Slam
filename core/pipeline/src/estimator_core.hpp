@@ -198,6 +198,9 @@ struct CoreCounters {
   std::uint64_t n_nonfinite_imu = 0;             ///< IMU samples dropped (non-finite acc or gyro)
   std::uint64_t n_odom_factors = 0;              ///< wheel factors added
   std::uint64_t n_odom_rejected = 0;             ///< wheel deltas dropped by the time check
+  std::uint64_t n_odom_gated = 0;                ///< wheel deltas dropped by the ADR-035 gate
+  std::uint64_t n_wheel_auto_disabled = 0;       ///< ADR-036: 1 once the wheel was switched off
+  std::uint64_t n_odom_dropped_disabled = 0;     ///< ADR-036: wheel factors dropped after that
   std::uint64_t n_backend_failures = 0;          ///< optimize() errors (stub build: every keyframe)
   std::uint64_t n_gravity_factor_gated = 0;      ///< kf-0 gravity factor not added (rest gate)
   std::uint64_t n_gravity_factor_removed = 0;    ///< removed by the chi-square check (ADR-020)
@@ -415,6 +418,14 @@ class EstimatorCore {
                     const common::MatchResult& match,
                     const common::PoseCovariance& cov_b,
                     common::PoseCovariance& cov_out);
+  // ADR-035 (wheel_odom.gate_enabled): true when the wheel delta `d` of keyframes t_i -> t_j
+  // fails the chi-square check against msg.T_bi_bj / msg.lidar_cov (not run when the LiDAR has a
+  // degenerate direction). Logs once per run.
+  bool odom_gated(const common::OdomDelta& d,
+                  common::Timestamp t_i,
+                  common::Timestamp t_j,
+                  const KeyframeMsg& msg,
+                  bool lidar_degenerate);
   // The keyframe cloud at `t` (from pre_out_) into `out`, for the backend's store.
   void prepare_keyframe_cloud(common::Timestamp t, common::ScanFrame& out);
   // Prediction preintegrator restarted at front_ (bias) with the boundary sample.
@@ -468,6 +479,7 @@ class EstimatorCore {
   // time of the last GNSS fix it was read at.
   WheelOdometer odometer_{cfg_.gnss.align_yaw_wheel_gap_periods};
   bool wheel_gap_logged_ = false;  // one log line per run (backlog G9)
+  bool odom_gate_logged_ = false;  // one log line per run (ADR-035)
   bool have_fix_odometer_t_ = false;
   common::Timestamp last_fix_odometer_t_{};
   // Design 2b: total absolute heading variation of the front end (rad), summed scan to scan when

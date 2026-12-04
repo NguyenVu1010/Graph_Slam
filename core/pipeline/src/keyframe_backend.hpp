@@ -193,6 +193,8 @@ struct BackendCounters {
   std::uint64_t n_gnss_realign = 0;
   std::uint64_t n_gnss_wheel_mismatch = 0;
   std::uint64_t n_gnss_frontend_wheel_disagree = 0;
+  std::uint64_t n_wheel_auto_disabled = 0;    // ADR-036: 1 once the wheel was switched off
+  std::uint64_t n_odom_dropped_disabled = 0;  // ADR-036: wheel factors dropped after that
   std::uint64_t n_gnss_prealign_attached = 0;
   std::uint64_t n_gnss_prealign_static = 0;
   std::uint64_t n_gnss_prealign_dropped = 0;
@@ -265,7 +267,8 @@ class KeyframeBackend {
   /// One GNSS fix (gnss.enabled): gates, aligns and queues it for the next keyframe
   /// (GnssFusion::on_fix), or, when `preinit`, keeps it for keyframe 0
   /// (GnssFusion::on_preinit_fix). Fires CoreObserver::on_track_readings, on_alignment and
-  /// on_fix_accepted. No allocation.
+  /// on_fix_accepted. No allocation. ADR-036: once the wheel is switched off
+  /// (wheel_odom.auto_disable_mismatch_chunks) the fix goes to the aligner without wheel readings.
   void on_gnss_fix(const GnssFixMsg& msg);
 
   /// ADR-033 decision 9, called while no backend thread runs: with a channel, add_keyframe()
@@ -363,6 +366,9 @@ class KeyframeBackend {
   // returns n. Counts them (n_gnss_factors) and reports each (CoreObserver::on_gnss_factor).
   std::size_t collect_gnss(common::KeyId j, common::Timestamp t, const common::Pose& T_w_bj);
   void sync_prealign_counters();
+  // ADR-036: switches the wheel off (fusion_.drop_wheel(), later odometry factors dropped) once
+  // the track-yaw aligner's wheel mismatch streak reaches wheel_odom.auto_disable_mismatch_chunks.
+  void maybe_disable_wheel();
   // Map update of keyframe j (add_keyframe): inserts `cloud_l` (may be nullptr) at T_w_bj and
   // the window entry, then the rebuild check when `check_rebuild`; publishes.
   void update_map(common::KeyId j,
@@ -437,6 +443,7 @@ class KeyframeBackend {
   bool gnss_reject_streak_ = false;
   bool track_restart_logged_ = false;      // one log line until the next alignment
   bool track_fe_disagree_logged_ = false;  // one log line per run (backlog G3)
+  bool wheel_disabled_ = false;            // ADR-036: wheel switched off for the rest of the run
   std::uint64_t n_alignments_seen_ = 0;    // observer only: alignments reported so far
   int loop_skip_ = 0;  // keyframes left to skip after an accepted loop (min_interval_keyframes)
   // KeyIds are dense from 0 (backend::Graph::add_keyframe): the newest id + 1, 0 before keyframe 0.

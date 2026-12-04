@@ -394,6 +394,9 @@ class GnssTrackYawAligner {
   /// more than its noise and the slip fraction (wheels turning on a still body, an odometer
   /// with a wrong scale, slipping wheels; gnss.md section 5.1).
   [[nodiscard]] int n_wheel_mismatches() const { return n_wheel_mismatches_; }
+  /// Consecutive wheel/GNSS checks that found a mismatch, up to now (0 after a check that
+  /// agreed). The pipeline's wheel auto-disable (wheel_odom.auto_disable_mismatch_chunks) reads it.
+  [[nodiscard]] int wheel_mismatch_streak() const { return wheel_mismatch_streak_; }
   /// Times all segments were replaced by those since the last mismatch, because the segments
   /// as a whole had fallen behind the wheel travel while the recent ones agree with it (the robot
   /// drives again after its wheels turned on a still body).
@@ -587,6 +590,7 @@ class GnssTrackYawAligner {
   int n_wheel_turns_ = 0;
   int n_wheel_restarts_ = 0;
   int n_wheel_mismatches_ = 0;
+  int wheel_mismatch_streak_ = 0;  // consecutive mismatching checks
   int n_fe_wheel_disagree_ = 0;
   double yaw_rad_ = 0.0;
   double yaw_sigma_rad_ = 0.0;  // set to +inf in the constructor

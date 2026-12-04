@@ -87,4 +87,33 @@ TEST(WheelOdometer, NoGapBeforeANominalPeriodOrWithInfinity) {
   EXPECT_EQ(never.last_t(), Timestamp{5000 * kMs});
 }
 
+// gnss.md section 5.4: the reading at a fix time. 0.8 m/s at 10 Hz (samples at 0, 100, 200 ms):
+// after the last sample the speed is held for at most one nominal period (100 ms), inside the last
+// interval the trapezoid is cut at t, before the previous sample the previous reading holds.
+TEST(WheelOdometer, ReadingAtFixTimeKnownAnswer) {
+  WheelOdometer odo(3.0);
+  EXPECT_DOUBLE_EQ(odo.reading_at(Timestamp{0}), 0.0);
+  ASSERT_FALSE(odo.push(Timestamp{0}, 0.8));
+  EXPECT_DOUBLE_EQ(odo.reading_at(Timestamp{50 * kMs}), 0.0);  // no period known yet
+  ASSERT_FALSE(odo.push(Timestamp{100 * kMs}, 0.8));
+  ASSERT_FALSE(odo.push(Timestamp{200 * kMs}, 0.8));
+  EXPECT_NEAR(odo.reading_m(), 0.16, 1e-12);
+  EXPECT_NEAR(odo.reading_at(Timestamp{200 * kMs}), 0.16, 1e-12);
+  EXPECT_NEAR(odo.reading_at(Timestamp{250 * kMs}), 0.20, 1e-12);
+  EXPECT_NEAR(odo.reading_at(Timestamp{1000 * kMs}), 0.24, 1e-12);  // held one period only
+  EXPECT_NEAR(odo.reading_at(Timestamp{150 * kMs}), 0.12, 1e-12);
+  EXPECT_NEAR(odo.reading_at(Timestamp{50 * kMs}), 0.08, 1e-12);
+}
+
+// A speed ramp 0 -> 1 m/s over 1 s: inside the interval the reading is the integral of the
+// linear speed, t^2 / 2 (0.125 m at 0.5 s); it meets the trapezoid at the last sample.
+TEST(WheelOdometer, ReadingAtInterpolatesSpeedRamp) {
+  WheelOdometer odo;
+  ASSERT_FALSE(odo.push(Timestamp{0}, 0.0));
+  ASSERT_FALSE(odo.push(Timestamp{1000 * kMs}, 1.0));
+  EXPECT_NEAR(odo.reading_at(Timestamp{500 * kMs}), 0.125, 1e-12);
+  EXPECT_NEAR(odo.reading_at(Timestamp{250 * kMs}), 0.03125, 1e-12);
+  EXPECT_NEAR(odo.reading_at(Timestamp{1000 * kMs}), odo.reading_m(), 1e-12);
+}
+
 }  // namespace

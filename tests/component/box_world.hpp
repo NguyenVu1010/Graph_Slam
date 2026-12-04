@@ -57,6 +57,12 @@ struct BoxWorldParams {
   std::int64_t gnss_offset_ns = 0;   // ns, GNSS stamps at t0 + offset + k / gnss_rate_hz
   double gnss_outage_start_s = 0.0;  // s after t0: no fix in [start, start + duration)
   double gnss_outage_s = 0.0;        // s, outage duration (0: none)
+  // Wheel faults (ADR-035): a wrong odometer scale (v and omega multiplied), and a slip window
+  // where the wheel speed over-reads by wheel_slip_extra_mps in [start, start + duration).
+  double wheel_scale = 1.0;
+  double wheel_slip_start_s = 0.0;    // s after t0
+  double wheel_slip_s = 0.0;          // s, slip duration (0: none)
+  double wheel_slip_extra_mps = 0.0;  // m/s, added to the wheel speed while slipping
   common::Pose T_b_l = box_default_T_b_l();
   common::Vec3 p_b_g{-0.20, 0.10, 0.60};  // m, antenna lever arm in b
   // IMU white noise densities, equal to config/default.yaml.
@@ -156,8 +162,12 @@ inline common::WheelSample box_wheel(const BoxWorldParams& p, common::Timestamp 
   const PathState ps = box_path(p, t);
   common::WheelSample w;
   w.t = t;
-  w.v_mps = ps.v_mps;
-  w.omega_radps = box_kappa(p) * ps.v_mps;
+  w.v_mps = p.wheel_scale * ps.v_mps;
+  w.omega_radps = p.wheel_scale * box_kappa(p) * ps.v_mps;
+  const double t_rel_s = static_cast<double>(t.ns - p.t0_ns) * 1e-9;
+  if (t_rel_s >= p.wheel_slip_start_s && t_rel_s < p.wheel_slip_start_s + p.wheel_slip_s) {
+    w.v_mps += p.wheel_slip_extra_mps;
+  }
   return w;
 }
 

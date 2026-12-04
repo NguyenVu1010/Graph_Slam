@@ -201,7 +201,9 @@ BackendUpdate KeyframeBackend::add_keyframe(const KeyframeMsg& msg) {
                             msg.T_bi_bj,
                             msg.lidar_cov,
                             msg.has_degeneracy ? &msg.lidar_degeneracy_b : nullptr);
-    if (msg.has_odom) {
+    if (msg.has_odom && wheel_disabled_) {
+      ++counters_.n_odom_dropped_disabled;  // ADR-036: the wheel was switched off
+    } else if (msg.has_odom) {
       graph_.add_odom_factor(msg.i, j, msg.odom);
     }
   }
@@ -414,6 +416,23 @@ void KeyframeBackend::sync_prealign_counters() {
   counters_.n_gnss_prealign_rejected = fusion_.n_prealign_rejected();
 }
 
+void KeyframeBackend::maybe_disable_wheel() {
+  const int n = cfg_.wheel_odom.auto_disable_mismatch_chunks;
+  if (wheel_disabled_ || n <= 0 || !cfg_.wheel_odom.enabled ||
+      fusion_.track_wheel_mismatch_streak() < n) {
+    return;
+  }
+  // ADR-036: the GNSS track has disagreed with the wheel travel for n chunks in a row (a wrong
+  // odometer scale, wheels that keep slipping): no-wheel mode for the rest of the run.
+  wheel_disabled_ = true;
+  fusion_.drop_wheel();
+  counters_.n_wheel_auto_disabled = 1;
+  common::log_warn(
+      "wheel odometry switched off: the GNSS track disagreed with the wheel travel for "
+      "wheel_odom.auto_disable_mismatch_chunks chunks in a row (wrong odometer scale or "
+      "persistent slip); see Stats::n_wheel_auto_disabled");
+}
+
 void KeyframeBackend::on_gnss_fix(const GnssFixMsg& msg) {
   const common::GnssMeasurement& m = msg.m;
   if (msg.preinit) {
@@ -425,11 +444,20 @@ void KeyframeBackend::on_gnss_fix(const GnssFixMsg& msg) {
     }
     return;
   }
+  // ADR-036: no wheel data for the aligner once the wheel is switched off.
+  gnss::TrackYawReadings no_wheel;
+  const gnss::TrackYawReadings* readings = &msg.readings;
+  if (wheel_disabled_) {
+    no_wheel = msg.readings;
+    no_wheel.wheel_odometer_m = std::numeric_limits<double>::quiet_NaN();
+    no_wheel.wheel_gap_bound_m = std::numeric_limits<double>::quiet_NaN();
+    readings = &no_wheel;
+  }
   if (observer() != nullptr) {
-    observer()->on_track_readings(m.t, msg.readings);
+    observer()->on_track_readings(m.t, *readings);
   }
   FixOutcome outcome = FixOutcome::kAccepted;
-  (void)fusion_.on_fix(m, msg.T_w_b, msg.P_w_b, &outcome, msg.readings);
+  (void)fusion_.on_fix(m, msg.T_w_b, msg.P_w_b, &outcome, *readings);
   if (fusion_.n_track_wheel_mismatches() != counters_.n_gnss_wheel_mismatch) {
     counters_.n_gnss_wheel_mismatch = fusion_.n_track_wheel_mismatches();
     if (!track_restart_logged_) {
@@ -439,6 +467,7 @@ void KeyframeBackend::on_gnss_fix(const GnssFixMsg& msg) {
       track_restart_logged_ = true;
     }
   }
+  maybe_disable_wheel();
   if (fusion_.n_track_frontend_wheel_disagreements() != counters_.n_gnss_frontend_wheel_disagree) {
     counters_.n_gnss_frontend_wheel_disagree = fusion_.n_track_frontend_wheel_disagreements();
     if (!track_fe_disagree_logged_) {
