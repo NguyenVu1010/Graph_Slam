@@ -13,12 +13,15 @@
 #include <vector>
 
 #include "mss/common/logger.hpp"
+#include "mss/common/timestamp.hpp"
 #include "mss/map/voxel_map.hpp"
 #include "mss/pipeline/bounded_queue.hpp"
 #include "mss/pipeline/merge_order.hpp"
 
 #include "estimator_core.hpp"
+#include "latency_recorder.hpp"
 #include "map_downsample.hpp"
+#include "thread_setup.hpp"
 
 namespace mss::pipeline {
 namespace {
@@ -96,7 +99,8 @@ struct Estimator::Impl {
         imu_depth(
             checked_depth(c.realtime.imu_queue_depth, kMaxImuQueue, "realtime.imu_queue_depth")),
         aux_depth(
-            checked_depth(c.realtime.aux_queue_depth, kMaxAuxQueue, "realtime.aux_queue_depth")) {
+            checked_depth(c.realtime.aux_queue_depth, kMaxAuxQueue, "realtime.aux_queue_depth")),
+        threads(std::make_unique<detail::ThreadSetup>(c.realtime)) {
     if (c.realtime.max_points_per_scan == 0) {
       throw std::invalid_argument("realtime.max_points_per_scan: must be > 0");
     }
@@ -179,6 +183,10 @@ struct Estimator::Impl {
   // loop_closure.enabled, the loop thread (decision 9).
   std::thread backend_thread;
   std::thread loop_thread;
+  // ADR-033 decision 6: realtime.* for each thread; on the heap so the threads keep its address.
+  std::unique_ptr<detail::ThreadSetup> threads;
+  // ADR-033 decision 7: CPU time of the caller's thread inside run_once() / flush().
+  std::int64_t frontend_cpu_ns = 0;
 
   // Ring of the most recent push_scan() wall times in microseconds.
   std::array<double, kLatencySamples> latency_us{};
@@ -343,13 +351,17 @@ common::Estimate Estimator::latest_state() const {
 }
 
 void Estimator::run_once() {
+  const std::int64_t cpu0 = detail::thread_cpu_ns();
   impl_->drain(/*require_imu_coverage=*/true);
+  impl_->frontend_cpu_ns += detail::thread_cpu_ns() - cpu0;
 }
 
 void Estimator::flush() {
+  const std::int64_t cpu0 = detail::thread_cpu_ns();
   impl_->drain(/*require_imu_coverage=*/false);
   impl_->core->on_end_of_data();
   impl_->stop_backend();  // end of data: the backend drains, its last corrections are applied
+  impl_->frontend_cpu_ns += detail::thread_cpu_ns() - cpu0;
 }
 
 void Estimator::start() {
@@ -363,12 +375,16 @@ void Estimator::start() {
     return;
   }
   detail::EstimatorCore* core = s.core.get();
+  detail::ThreadSetup* setup = s.threads.get();
   // ADR-033 decision 9: the loop thread first (it waits for searches), then the backend that
   // hands them over. Without it the backend searches itself.
   if (core->wants_loop_thread()) {
     core->start_loop();
     try {
-      s.loop_thread = std::thread([core] { core->run_loop(); });
+      s.loop_thread = std::thread([core, setup] {
+        setup->apply(detail::ThreadRole::kLoop);
+        core->run_loop();
+      });
     } catch (const std::system_error& e) {
       common::log_error(std::string("Estimator::start: cannot create the loop thread, the "
                                     "backend searches for loops itself: ") +
@@ -377,7 +393,10 @@ void Estimator::start() {
   }
   core->start_backend(s.loop_thread.joinable());
   try {
-    s.backend_thread = std::thread([core] { core->run_backend(); });
+    s.backend_thread = std::thread([core, setup] {
+      setup->apply(detail::ThreadRole::kBackend);
+      core->run_backend();
+    });
   } catch (const std::system_error& e) {
     core->finish_backend();  // nothing was sent yet: back to the sequential path
     s.stop_loop();
@@ -393,6 +412,10 @@ void Estimator::start() {
 
 void Estimator::stop() {
   impl_->stop_backend();
+}
+
+void Estimator::apply_frontend_realtime() {
+  impl_->threads->apply(detail::ThreadRole::kFrontend);
 }
 
 Estimator::Stats Estimator::stats() const {
@@ -448,6 +471,24 @@ Estimator::Stats Estimator::stats() const {
   const map::VoxelMap& m = snap->map;
   out.n_map_points = m.num_points();
   out.n_map_spacing_replaced = c.n_map_spacing_replaced_cleared + m.num_spacing_replaced();
+  const detail::LatencySummary kf = s.core->keyframe_latency().summary();
+  out.backend_keyframe_ms_p50 = kf.p50_ms;
+  out.backend_keyframe_ms_p95 = kf.p95_ms;
+  out.backend_keyframe_ms_max = kf.max_ms;
+  out.n_backend_keyframe_samples = kf.n;
+  const detail::LatencySummary ls = s.core->loop_search_latency().summary();
+  out.loop_search_ms_p50 = ls.p50_ms;
+  out.loop_search_ms_p95 = ls.p95_ms;
+  out.loop_search_ms_max = ls.max_ms;
+  out.n_loop_search_samples = ls.n;
+  const auto seconds = [](std::int64_t ns) {
+    return static_cast<double>(ns) / static_cast<double>(common::kNanosecondsPerSecond);
+  };
+  out.frontend_cpu_s = seconds(s.frontend_cpu_ns);
+  out.backend_cpu_s = seconds(s.core->backend_cpu_ns());
+  out.loop_cpu_s = seconds(s.core->loop_cpu_ns());
+  out.n_realtime_applied = s.threads->n_applied();
+  out.n_realtime_failures = s.threads->n_failed();
   const std::size_t n = s.latency_count;
   if (n > 0) {
     // Off the hot path: sort a copy of the stored samples.

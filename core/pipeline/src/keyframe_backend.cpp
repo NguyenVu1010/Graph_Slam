@@ -172,6 +172,15 @@ void KeyframeBackend::log_backend_failure(const std::string& reason) {
 }
 
 BackendUpdate KeyframeBackend::add_keyframe(const KeyframeMsg& msg) {
+  using Clock = std::chrono::steady_clock;
+  const Clock::time_point t0 = Clock::now();  // diagnostics only (ADR-033 decision 7)
+  BackendUpdate u = add_keyframe_impl(msg);
+  const std::chrono::duration<double, std::milli> dt = Clock::now() - t0;
+  keyframe_ms_.add(dt.count());
+  return u;
+}
+
+BackendUpdate KeyframeBackend::add_keyframe_impl(const KeyframeMsg& msg) {
   // Wall time, for the loop latency only (never part of an estimate).
   const std::chrono::steady_clock::time_point t_keyframe = std::chrono::steady_clock::now();
   BackendUpdate u;
@@ -528,10 +537,14 @@ bool KeyframeBackend::build_loop_views(common::KeyId j,
 
 loop::LoopResult KeyframeBackend::detect_loop(common::Span<const loop::KeyframeView> views,
                                               const loop::RelativeCovarianceSource* rel) {
-  if (hooks_ != nullptr && hooks_->loop_inject) {  // test-only seam
-    return hooks_->loop_inject(views);
-  }
-  return loop_.detect(views[views.size() - 1], views, rel);
+  using Clock = std::chrono::steady_clock;
+  const Clock::time_point t0 = Clock::now();  // diagnostics only (ADR-033 decision 7)
+  loop::LoopResult r = (hooks_ != nullptr && hooks_->loop_inject)  // test-only seam
+                           ? hooks_->loop_inject(views)
+                           : loop_.detect(views[views.size() - 1], views, rel);
+  const std::chrono::duration<double, std::milli> dt = Clock::now() - t0;
+  loop_search_ms_.add(dt.count());
+  return r;
 }
 
 void KeyframeBackend::run_loop_search(LoopSlot& slot, const loop::RelativeCovarianceSource* rel) {

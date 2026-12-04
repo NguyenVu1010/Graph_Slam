@@ -728,7 +728,36 @@ Config read_config(Reader& r) {
   r.field("realtime.aux_queue_depth", c.realtime.aux_queue_depth, Range::kPositive);
   r.field("realtime.max_points_per_scan", c.realtime.max_points_per_scan, Range::kPositive);
   r.field("realtime.pin_cores", c.realtime.pin_cores);
-  r.field("realtime.priority", c.realtime.priority);
+  // ADR-033 decision 6. Integer keys in [lo, hi], checked here because Range has no such bound.
+  const auto bounded = [&r](const std::string& key, int& out, int lo, int hi, const char* what) {
+    int v = 0;
+    if (r.field(key, v)) {
+      r.check(key, v >= lo && v <= hi, std::string(what) + " (got " + std::to_string(v) + ")");
+      out = v;
+    }
+  };
+  // CPU_SETSIZE (glibc) is 1024: the largest index a cpu_set_t holds is 1023.
+  constexpr int kMaxCore = 1023;
+  constexpr const char* kCoreRange = "must be -1 (unpinned) or a CPU index in [0, 1023]";
+  bounded("realtime.frontend_core", c.realtime.frontend_core, -1, kMaxCore, kCoreRange);
+  bounded("realtime.backend_core", c.realtime.backend_core, -1, kMaxCore, kCoreRange);
+  bounded("realtime.loop_core", c.realtime.loop_core, -1, kMaxCore, kCoreRange);
+  r.field("realtime.frontend_sched_fifo", c.realtime.frontend_sched_fifo);
+  // Linux SCHED_FIFO priorities: sched_get_priority_min/max(SCHED_FIFO) = 1 / 99.
+  constexpr int kMinFifo = 1;
+  constexpr int kMaxFifo = 99;
+  bounded("realtime.frontend_priority",
+          c.realtime.frontend_priority,
+          kMinFifo,
+          kMaxFifo,
+          "must be in [1, 99] (SCHED_FIFO)");
+  // Linux nice values: [-20, 19].
+  constexpr int kMinNice = -20;
+  constexpr int kMaxNice = 19;
+  bounded(
+      "realtime.backend_nice", c.realtime.backend_nice, kMinNice, kMaxNice, "must be in [-20, 19]");
+  bounded("realtime.loop_nice", c.realtime.loop_nice, kMinNice, kMaxNice, "must be in [-20, 19]");
+  r.field("realtime.lock_memory", c.realtime.lock_memory);
   return c;
 }
 

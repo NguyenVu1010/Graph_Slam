@@ -373,6 +373,26 @@ TEST(EstimatorThreads, LoopThreadFindsLoopsLikeSequential) {
   EXPECT_GT(s.n_loop_searches, 0U);
   EXPECT_EQ(seq.stats.n_loop_requests_dropped, 0U);  // sequential: nothing is handed over
   EXPECT_EQ(s.n_backend_updates_dropped, 0U);
+  // ADR-033 decision 7, per-thread load: one backend sample per keyframe and one loop sample per
+  // search on both paths; CPU time on the threads that ran (no timing thresholds).
+  for (const Estimator::Stats* st : {&seq.stats, &s}) {
+    EXPECT_EQ(st->n_backend_keyframe_samples, st->n_keyframes);
+    EXPECT_EQ(st->n_loop_search_samples, st->n_loop_searches);
+    EXPECT_GT(st->backend_keyframe_ms_max, 0.0);
+    EXPECT_LE(st->backend_keyframe_ms_p50, st->backend_keyframe_ms_p95);
+    EXPECT_LE(st->backend_keyframe_ms_p95, st->backend_keyframe_ms_max);
+    EXPECT_LE(st->loop_search_ms_p50, st->loop_search_ms_p95);
+    EXPECT_LE(st->loop_search_ms_p95, st->loop_search_ms_max);
+    EXPECT_EQ(st->n_realtime_applied + st->n_realtime_failures, 0U);  // defaults: nothing asked
+  }
+  EXPECT_EQ(seq.stats.backend_cpu_s, 0.0);  // sequential: no backend or loop thread
+  EXPECT_EQ(seq.stats.loop_cpu_s, 0.0);
+#if defined(__linux__)
+  EXPECT_GT(seq.stats.frontend_cpu_s, 0.0);
+  EXPECT_GT(s.frontend_cpu_s, 0.0);
+  EXPECT_GT(s.backend_cpu_s, 0.0);
+  EXPECT_GT(s.loop_cpu_s, 0.0);
+#endif
   if (kWithGtsam) {
     ASSERT_GT(seq.stats.n_loops_accepted, 0U);
     EXPECT_GT(s.n_loops_accepted, 0U);
@@ -534,6 +554,50 @@ TEST(EstimatorThreads, LoopThreadStartStopJoinCleanly) {
   EXPECT_EQ(r.estimates.size(), expected_estimates(p, cfg));
   EXPECT_GT(r.stats.n_loop_searches, 0U);
   EXPECT_LT(trajectory_errors(p, r.estimates).ate_m, 0.2);
+}
+
+// ADR-033 decision 6: every requested scheduling setting is either applied or counted as a
+// failure (with a warning), never fatal, privileged or not: on the CI runner SCHED_FIFO and a
+// core outside the cpuset fail, as root they succeed. Six settings: front-end core and FIFO,
+// backend core and nice, loop core and nice. The front-end applies before start(), so the threads
+// start from its core and policy and must leave the inherited SCHED_FIFO (counted only on a
+// failure). It runs on a thread of its own, so the test process keeps its scheduling.
+TEST(EstimatorThreads, RealtimeSettingsAppliedOrCounted) {
+  const BoxWorldParams p;
+  Config cfg = threaded(box_config(p, false, true, test_dir(), kLoopOnYaml));
+  cfg.realtime.pin_cores = true;
+  cfg.realtime.frontend_core = 0;
+  cfg.realtime.backend_core = 0;
+  cfg.realtime.loop_core = 0;
+  cfg.realtime.frontend_sched_fifo = true;
+  cfg.realtime.frontend_priority = 1;
+  cfg.realtime.backend_nice = 1;  // raising nice needs no privilege
+  cfg.realtime.loop_nice = 1;
+  Estimator::Stats st;
+  std::thread frontend([&cfg, &st] {
+    Estimator est(cfg);
+    est.apply_frontend_realtime();
+    est.start();
+    est.stop();  // both threads applied their settings before they ran
+    st = est.stats();
+  });
+  frontend.join();
+  std::printf("[ threads ] realtime: %llu applied, %llu failed\n",
+              static_cast<unsigned long long>(st.n_realtime_applied),
+              static_cast<unsigned long long>(st.n_realtime_failures));
+  EXPECT_EQ(st.n_realtime_applied + st.n_realtime_failures, 6U);
+#if !defined(__linux__)
+  EXPECT_EQ(st.n_realtime_failures, 6U);  // not supported: every setting counted
+#endif
+
+  // The defaults ask for nothing.
+  const Config plain = threaded(box_config(p, false, true, test_dir(), kLoopOnYaml));
+  Estimator est(plain);
+  est.apply_frontend_realtime();
+  est.start();
+  est.stop();
+  EXPECT_EQ(est.stats().n_realtime_applied, 0U);
+  EXPECT_EQ(est.stats().n_realtime_failures, 0U);
 }
 
 }  // namespace
