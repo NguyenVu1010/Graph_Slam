@@ -504,13 +504,21 @@ Format of an entry: **symptom** → cause → fix → rule.
   (`test_sim03_consistency` ties `config/sim/*.yaml` to `sim/noise/default.yaml`), and have the
   person who implements a number re-derive it.
 
-### 2.2 Determinism needs the whole stack (PR #17, ADR-018)
+### 2.2 Determinism needs the whole stack (PR #17, ADR-018, ADR-033)
 
-- **Symptom.** `deterministic: true` did not give bit-identical runs: GTSAM uses TBB.
+- **Symptom.** None observed. GTSAM is built with TBB, so `deterministic: true` relied on an
+  implementation detail, but multi-threaded iSAM2 runs were byte-identical (ADR-018,
+  `test_backend_determinism`: 0 of 5 runs differ, again at 30c67e7), and so was `est.tum` of
+  E-01 with the TBB limit removed (5 of 5). What does change between runs is
+  `deterministic: false` (the ADR-033 backend and loop threads) replayed as fast as possible:
+  every run's `est.tum` differs, by 0.2 to 1.6 mm between runs and 4.2 mm from the
+  sequential run; at sensor rate (`--pace 1`) three runs matched (ADR-033, note of 2026-12-06).
 - **Fix.** A process-lifetime `tbb::global_control` limiting parallelism to 1 when the backend
-  is configured single-threaded; the exported CMake config declares the TBB dependency.
-- **Rule.** List every library that spawns threads and show the bit-identical test passes
-  with each one constrained.
+  is configured single-threaded, as a guarantee rather than a repair; deterministic mode creates
+  no pipeline threads; the exported CMake config declares the TBB dependency.
+- **Rule.** List every library that spawns threads and constrain each one. A bit-identical test
+  only proves the limit if it can fail without it (`BackendDeterminism.SingleThreadRunsAreBitIdentical`
+  cannot). E-02 covers the same machine and binary in deterministic mode only.
 
 ### 2.3 Hot-path allocations arrive through the side door (PR #13)
 
