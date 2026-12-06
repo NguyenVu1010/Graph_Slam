@@ -168,17 +168,29 @@ PYTHONPATH=~/mss-kiss-pydeps:eval:sim:tools python3 tools/kiss_icp_baseline.py \
 
 Wrapper ghi `est.tum` (`T_w_b`, stamp cuối scan) và `kiss_icp.json` (phiên bản, tham số, ATE, RPE). Hệ ta trên cùng bag: `tools/bag_to_mssdata.py <recording>/bag <run>/mssdata`, rồi `mss_bench config/default.yaml <run>/mssdata --overlay <overlay> --out <run>/ours`, chấm `est.tum` và `kf_opt.tum` bằng cùng hai hàm.
 
-Lần chạy đầu (2026-12-06, commit `30c67e7`, máy bàn i5-14400F, WSL Ubuntu 24.04): bản ghi ROOM-01 (`results/explorer/recordings/ROOM-01`, ghi 2026-11-05: Gazebo `warehouse`, một vòng phòng 89,4 m trong 221 s, LiDAR 16 tia 720 điểm 10 Hz, profile `sim/noise/default.yaml`, seed 42). Overlay của hệ ta: `config/sim/warehouse_e07_loops_on.yaml` (tham chiếu) và bản sao của nó với `wheel_odom.enabled` và `loop_closure.enabled` tắt (LiDAR + IMU); `deterministic: true`. KISS-ICP 1.3.0 tham số mặc định, `min_range` 0,5 m.
+Kết quả (2026-12-06; `mss_bench` build từ `30c67e7`, wrapper `tools/kiss_icp_baseline.py` ở `fb8492e`; máy bàn i5-14400F, WSL Ubuntu 24.04). Điều kiện chung cho cả hai hệ: cùng bag đã bridge, cùng `gt.tum`, cùng hai hàm chấm. Hệ ta chạy `deterministic: true` với overlay tham chiếu là biến thể `loops_on` của kịch bản và bản sao của nó tắt `wheel_odom.enabled` và `loop_closure.enabled` (LiDAR + IMU; GNSS đã tắt sẵn ở cả hai). KISS-ICP 1.3.0 tham số mặc định, `min_range` 0,5 m. Mỗi kịch bản ghi Gazebo một lần (seed 42); các seed khác là bridge lại cùng raw bag với `--seed N` (`sim/README.md`: lớp nhiễu tất định, Gazebo thì không), nên đổi nhiễu LiDAR, IMU, odom và GNSS, không đổi đường đi. Số là trung bình ± độ lệch chuẩn mẫu qua các seed, ATE kèm [min–max].
 
-| Hệ | Cảm biến | Quỹ đạo | ATE RMSE [m] | RPE10 [m] | RPE50 [m] | Cặp |
-| --- | --- | --- | --- | --- | --- | --- |
-| KISS-ICP 1.3.0 | LiDAR | mọi scan | 1,321 | 0,824 | 2,429 | 2209 |
-| Hệ ta | LiDAR + IMU | `est.tum` (trực tuyến) | 0,042 | 0,044 | 0,050 | 2188 |
-| Hệ ta | LiDAR + IMU | `kf_opt.tum` | 0,030 | 0,036 | 0,044 | 112 |
-| Hệ ta, tham chiếu ROOM-01 | LiDAR + IMU + bánh xe + loop (2 loop nhận) | `est.tum` | 0,045 | 0,054 | 0,050 | 2188 |
-| Hệ ta, tham chiếu ROOM-01 | LiDAR + IMU + bánh xe + loop | `kf_opt.tum` | 0,038 | 0,041 | 0,060 | 112 |
+- ROOM-01: `results/explorer/recordings/ROOM-01` (ghi 2026-11-05: Gazebo `warehouse`, một vòng phòng 89,4 m trong 221 s, LiDAR 16 tia 720 điểm 10 Hz, profile `sim/noise/default.yaml`), seed 42–46, overlay `config/sim/warehouse_e07_loops_on.yaml`. Seed 42 bridge lại cho đúng các số của lần chạy đầu.
+- E-07: ghi 2026-12-06 bằng `tools/record_scenario.sh sim/scenarios/E-07.yaml` (world `outdoor`, vòng 312 m cộng 30 m đi lại, 342 m trong 455 s sim, 254 s tường, raw bag 361 MB, báo cáo nhiễu PASS; bản ghi ở WSL, không trong repo), seed 42–44, overlay `config/sim/outdoor_e07_loops_on.yaml`.
 
-Hệ ta bắt đầu ước lượng sau cửa sổ tĩnh khởi tạo IMU (từ 2,1 s); KISS-ICP chấm trên cùng khoảng đó cho 1,318 m. KISS-ICP đi dài hơn thật 13 % (101,2 m so với 89,4 m), trôi chủ yếu theo trục x (dọc dãy kệ, RMSE 1,13 m) và z (cuối vòng cao 2,2 m); hệ ta 91,3 m. Đổi tham số KISS-ICP không cải thiện: voxel 0,5 m cho 1,656 m, 0,25 m cho 3,784 m, `max_range` 30 m (voxel 0,3 m) cho 4,028 m, tắt deskew cho 1,446 m. Thời gian mỗi scan: KISS-ICP trung bình 4,7 ms (Python gọi lõi C++, đa luồng); hệ ta p50 5,5 ms, p95 8,6 ms (LiDAR + IMU). Giới hạn: một bản ghi mô phỏng trong nhà, một seed; mặc định của KISS-ICP được chỉnh cho LiDAR ô tô 64–128 tia ngoài trời, còn ở đây là 16 tia thưa trong kho có kệ lặp lại, nên con số này không nói về KISS-ICP trên UrbanNav.
+| Kịch bản | Hệ | Cảm biến | Quỹ đạo | ATE RMSE [m] | RPE10 [m] | RPE50 [m] | Cặp |
+| --- | --- | --- | --- | --- | --- | --- | --- |
+| ROOM-01, 5 seed | KISS-ICP 1.3.0 | LiDAR | mọi scan | 1,178 ± 0,103 [1,032–1,321] | 0,744 ± 0,065 | 2,101 ± 0,257 | 2209 |
+| ROOM-01, 5 seed | Hệ ta | LiDAR + IMU | `est.tum` (trực tuyến) | 0,042 ± 0,002 [0,041–0,045] | 0,045 ± 0,001 | 0,050 ± 0,001 | 2188 |
+| ROOM-01, 5 seed | Hệ ta | LiDAR + IMU | `kf_opt.tum` | 0,030 ± 0,001 [0,028–0,032] | 0,036 ± 0,001 | 0,043 ± 0,001 | 112–114 |
+| ROOM-01, 5 seed | Hệ ta, tham chiếu | LiDAR + IMU + bánh xe + loop (2 loop nhận mỗi seed) | `est.tum` | 0,044 ± 0,002 [0,041–0,046] | 0,049 ± 0,004 | 0,050 ± 0,001 | 2188 |
+| ROOM-01, 5 seed | Hệ ta, tham chiếu | LiDAR + IMU + bánh xe + loop | `kf_opt.tum` | 0,041 ± 0,002 [0,038–0,044] | 0,043 ± 0,003 | 0,064 ± 0,003 | 112 |
+| E-07, 3 seed | KISS-ICP 1.3.0 | LiDAR | mọi scan | 35,83 ± 0,81 [34,94–36,52] | 8,85 ± 0,03 | 38,81 ± 0,51 | 4560 |
+| E-07, 3 seed | Hệ ta | LiDAR + IMU | `est.tum` (trực tuyến) | 8,83 ± 1,27 [7,46–9,95] | 2,53 ± 0,54 | 7,90 ± 1,76 | 4539 |
+| E-07, 3 seed | Hệ ta | LiDAR + IMU | `kf_opt.tum` | 8,50 ± 1,00 [7,45–9,45] | 2,82 ± 0,89 | 8,50 ± 2,08 | 334–348 |
+| E-07, 3 seed | Hệ ta, tham chiếu | LiDAR + IMU + bánh xe + loop (5 loop nhận mỗi seed) | `est.tum` | 0,894 ± 0,145 [0,761–1,049] | 0,634 ± 0,076 | 1,070 ± 0,143 | 4539 |
+| E-07, 3 seed | Hệ ta, tham chiếu | LiDAR + IMU + bánh xe + loop | `kf_opt.tum` | 0,160 ± 0,005 [0,156–0,166] | 0,071 ± 0,001 | 0,187 ± 0,002 | 338–340 |
+
+ROOM-01: hệ ta bắt đầu ước lượng sau cửa sổ tĩnh khởi tạo IMU (từ 2,1 s); KISS-ICP chấm trên cùng khoảng đó cho 1,318 m (seed 42). KISS-ICP đi dài hơn thật 13 đến 17 % (101,2 đến 104,9 m so với 89,4 m), seed 42 trôi chủ yếu theo trục x (dọc dãy kệ) và z; hệ ta 91,0 đến 91,5 m. Đổi tham số KISS-ICP không cải thiện (seed 42): voxel 0,5 m cho 1,656 m, 0,25 m cho 3,784 m, `max_range` 30 m (voxel 0,3 m) cho 4,028 m, tắt deskew cho 1,446 m.
+
+E-07: KISS-ICP đi được 166 đến 184 m trên 342 m thật (RPE10 gần 9 m trên đoạn 10 m), tức gần như đứng yên trên các đoạn thẳng: 16 tia thưa ngoài trời ít cấu trúc dọc hướng đi, và KISS-ICP không có IMU hay bánh xe để giữ tịnh tiến. Đổi tham số không cải thiện (seed 42): voxel 0,5 m cho 34,84 m, 0,25 m cho 36,09 m, `max_range` 50 m (voxel 0,5 m) cho 39,39 m, tắt deskew cho 36,62 m. Hệ ta LiDAR + IMU cũng trôi nhiều ở đây (đầu–cuối 8,9 đến 16,2 m); bánh xe và loop đưa `kf_opt.tum` về 0,16 m.
+
+Tỉ số ATE KISS-ICP / hệ ta LiDAR + IMU (`est.tum`) là khoảng 28 lần trên ROOM-01 và khoảng 4 lần trên E-07: không có một tỉ số chung để trích dẫn. Thời gian mỗi scan (lần chạy đầu, ROOM-01 seed 42, máy không tải khác): KISS-ICP trung bình 4,7 ms (Python gọi lõi C++, đa luồng); hệ ta p50 5,5 ms, p95 8,6 ms (LiDAR + IMU). Các lần chạy nhiều seed chạy song song với bản ghi Gazebo nên không dùng để đo thời gian. Giới hạn: hai bản ghi mô phỏng, seed chỉ đổi nhiễu chứ không đổi đường đi; mặc định của KISS-ICP được chỉnh cho LiDAR ô tô 64–128 tia, còn ở đây là 16 tia thưa, nên các con số này không nói về KISS-ICP trên UrbanNav.
 
 ## Pipeline CI/CD
 
