@@ -65,3 +65,21 @@
 - Hàng đợi, snapshot và message nằm trong `core/pipeline`; module vẫn không biết luồng.
 - Front-end dùng bản đồ trễ tối đa một keyframe so với backend; scan matching vẫn đúng vì bản đồ cục bộ thay đổi chậm.
 - Hai lần chạy đa luồng có thể khác nhau nhỏ do thời điểm áp `T_corr`; mọi so sánh baseline dùng chế độ tất định.
+
+## Ghi chú 2026-12-06: đo tính tất định, E-02 so với gì
+
+Đo lại ở `30c67e7` (WSL Ubuntu 24.04, i5-14400F 12 luồng, GTSAM 4.2 có TBB): `mss_bench` trên dữ liệu E-01 của lần chạy tích hợp cục bộ (579 pose trong `est.tum`), `config/default.yaml` với overlay của E-01, số CPU giới hạn bằng `taskset`, so `est.tum` bằng SHA-256.
+
+| Chế độ | Lần chạy | `est.tum` | Lệch vị trí lớn nhất | ATE E-01 |
+| --- | --- | --- | --- | --- |
+| `deterministic: true`, 1 / 4 / 12 CPU | 3 / 2 / 3 | giống nhau 8/8 | 0 | 2,158 mm |
+| `deterministic: true`, `loop_closure.enabled`, 12 CPU | 3 | giống nhau 3/3 | 0 | 2,237 mm |
+| `deterministic: true`, bản build tạm bỏ giới hạn TBB của ADR-018 | 5 | giống nhau 5/5, cùng hash với các dòng trên | 0 | 2,158 mm |
+| `deterministic: false`, phát nhanh nhất có thể, 12 CPU | 3 | 3 hash khác nhau | 1,4 đến 1,6 mm giữa các lần; 4,2 mm so với tuần tự | 2,155 đến 2,170 mm |
+| `deterministic: false`, phát nhanh nhất có thể, 4 CPU | 2 | khác nhau | 0,8 mm giữa hai lần; 4,2 mm so với tuần tự | 2,164 mm |
+| `deterministic: false`, `loop_closure.enabled` (luồng loop), 12 CPU | 3 | 3 hash khác nhau | 0,2 đến 1,1 mm giữa các lần; 4,2 mm so với tuần tự | 2,243 đến 2,250 mm |
+| `deterministic: false`, `--pace 1`, 12 CPU | 3 | giống nhau 3/3 | 4,2 mm so với tuần tự | 2,165 mm |
+
+- Câu "có thể khác nhau nhỏ" ở trên đúng: phát nhanh nhất có thể thì mọi lần chạy đa luồng khác nhau, 0,2 đến 1,6 mm giữa các lần và 4,2 mm so với tuần tự, ATE lệch dưới 1 % (trong ngưỡng 5 % của mục Kiểm thử). Phát theo nhịp cảm biến thì ba lần đo giống nhau; đó là quan sát trên một bản ghi, không phải bảo đảm.
+- `test_backend_determinism` ở cùng commit: các lần chạy iSAM2 nhiều luồng giống từng byte (0 trên 5 khác, như ADR-018). Chế độ tất định không dựa vào giới hạn TBB để ra cùng kết quả trên dữ liệu này; giới hạn là bảo đảm, không phải bản sửa.
+- **E-02 so với gì.** Quyết định 5 và mục Kiểm thử ghi E-02 "giống `v1.0.0` từng bit". Thực tế E-02 (`tools/run_integration.py`, hàm `judge` và vòng chạy E-01 rồi E-02) chạy `mss_bench` hai lần trên cùng máy, cùng binary, ở chế độ tất định, và so `est.tum` của hai lần từng byte. Không test nào so với tag `v1.0.0` hay giữa hai máy hoặc hai binary; câu "giống `v1.0.0`" chưa được kiểm tự động (PR #95 ghi một lần so tay trên hai bản ghi ROOM-01).
