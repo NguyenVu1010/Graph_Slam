@@ -152,7 +152,33 @@ E-01 đến E-03 chấm trên `est.tum` (ước lượng trực tuyến). E-07 v
 | PF-01 | Runner GitHub amd64 | Độ trễ mỗi scan p95 | Chỉ cảnh báo nếu chậm hơn baseline 20%, vì runner dùng chung nên số dao động | Mọi PR |
 | PF-02 | Pi5 8 GB | Độ trễ p95, CPU, RAM | p95 < 100 ms ở LiDAR 10 Hz; CPU < 300% (trên 400%); RAM < 2 GB | Trước mỗi release |
 | PF-03 | Pi5 8 GB | Chạy dài 30 phút | Không rò bộ nhớ, độ trễ không tăng theo thời gian | Trước mỗi release |
-| PF-04 | Máy bàn | UrbanNav HK và so baseline FAST-LIO2, LIO-SAM | Ghi bảng kết quả, không chặn merge | Thủ công |
+| PF-04 | Máy bàn | UrbanNav HK và bản ghi mô phỏng, so baseline FAST-LIO2, LIO-SAM, KISS-ICP (ADR-035) | Ghi bảng kết quả, không chặn merge | Thủ công |
+
+**PF-04: baseline so sánh**
+
+Mỗi baseline chạy trên cùng bag và chấm bằng cùng công cụ với hệ ta: ATE bằng `mss_eval.ate` (căn chỉnh SE(3), không scale), RPE10/RPE50 bằng `mss_explorer.metrics.rpe_t` trên cùng các cặp đã căn. Bảng luôn ghi cảm biến mà mỗi hệ dùng. Trạng thái: KISS-ICP đã nối (ADR-035); FAST-LIO2, LIO-SAM và bộ chuyển UrbanNav (`tools/convert_urbannav.py`, ADR-010) chưa có.
+
+KISS-ICP là odometry **chỉ LiDAR: không IMU, không bánh xe, không GNSS, không loop closure**. Cài vào thư mục riêng (gói kéo numpy 2, xem ADR-032) rồi chạy trên bag đã bridge của một bản ghi:
+
+```
+python3 -m pip install --target ~/mss-kiss-pydeps "kiss-icp==1.3.0" scipy pyyaml shapely jinja2
+PYTHONPATH=~/mss-kiss-pydeps:eval:sim:tools python3 tools/kiss_icp_baseline.py \
+    <recording>/bag --gt <recording>/gt.tum --out results/<run-id>/kiss_icp
+```
+
+Wrapper ghi `est.tum` (`T_w_b`, stamp cuối scan) và `kiss_icp.json` (phiên bản, tham số, ATE, RPE). Hệ ta trên cùng bag: `tools/bag_to_mssdata.py <recording>/bag <run>/mssdata`, rồi `mss_bench config/default.yaml <run>/mssdata --overlay <overlay> --out <run>/ours`, chấm `est.tum` và `kf_opt.tum` bằng cùng hai hàm.
+
+Lần chạy đầu (2026-12-06, commit `30c67e7`, máy bàn i5-14400F, WSL Ubuntu 24.04): bản ghi ROOM-01 (`results/explorer/recordings/ROOM-01`, ghi 2026-11-05: Gazebo `warehouse`, một vòng phòng 89,4 m trong 221 s, LiDAR 16 tia 720 điểm 10 Hz, profile `sim/noise/default.yaml`, seed 42). Overlay của hệ ta: `config/sim/warehouse_e07_loops_on.yaml` (tham chiếu) và bản sao của nó với `wheel_odom.enabled` và `loop_closure.enabled` tắt (LiDAR + IMU); `deterministic: true`. KISS-ICP 1.3.0 tham số mặc định, `min_range` 0,5 m.
+
+| Hệ | Cảm biến | Quỹ đạo | ATE RMSE [m] | RPE10 [m] | RPE50 [m] | Cặp |
+| --- | --- | --- | --- | --- | --- | --- |
+| KISS-ICP 1.3.0 | LiDAR | mọi scan | 1,321 | 0,824 | 2,429 | 2209 |
+| Hệ ta | LiDAR + IMU | `est.tum` (trực tuyến) | 0,042 | 0,044 | 0,050 | 2188 |
+| Hệ ta | LiDAR + IMU | `kf_opt.tum` | 0,030 | 0,036 | 0,044 | 112 |
+| Hệ ta, tham chiếu ROOM-01 | LiDAR + IMU + bánh xe + loop (2 loop nhận) | `est.tum` | 0,045 | 0,054 | 0,050 | 2188 |
+| Hệ ta, tham chiếu ROOM-01 | LiDAR + IMU + bánh xe + loop | `kf_opt.tum` | 0,038 | 0,041 | 0,060 | 112 |
+
+Hệ ta bắt đầu ước lượng sau cửa sổ tĩnh khởi tạo IMU (từ 2,1 s); KISS-ICP chấm trên cùng khoảng đó cho 1,318 m. KISS-ICP đi dài hơn thật 13 % (101,2 m so với 89,4 m), trôi chủ yếu theo trục x (dọc dãy kệ, RMSE 1,13 m) và z (cuối vòng cao 2,2 m); hệ ta 91,3 m. Đổi tham số KISS-ICP không cải thiện: voxel 0,5 m cho 1,656 m, 0,25 m cho 3,784 m, `max_range` 30 m (voxel 0,3 m) cho 4,028 m, tắt deskew cho 1,446 m. Thời gian mỗi scan: KISS-ICP trung bình 4,7 ms (Python gọi lõi C++, đa luồng); hệ ta p50 5,5 ms, p95 8,6 ms (LiDAR + IMU). Giới hạn: một bản ghi mô phỏng trong nhà, một seed; mặc định của KISS-ICP được chỉnh cho LiDAR ô tô 64–128 tia ngoài trời, còn ở đây là 16 tia thưa trong kho có kệ lặp lại, nên con số này không nói về KISS-ICP trên UrbanNav.
 
 ## Pipeline CI/CD
 

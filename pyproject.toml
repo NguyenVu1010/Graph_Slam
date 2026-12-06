@@ -9,6 +9,8 @@ dependencies = ["numpy>=1.26", "scipy>=1.12", "pyyaml>=6", "rosbags>=0.11", "sha
 eval = ["evo>=1.28", "matplotlib>=3.8", "allantools>=2024.6"]
 dev = ["ruff>=0.6", "pytest>=8"]
 explorer = ["streamlit>=1.39", "plotly>=5.24", "matplotlib>=3.8"]
+# PF-04 comparison baseline, eval only, pinned (ADR-035); never installed by CI.
+baseline = ["kiss-icp==1.3.0"]
 
 [build-system]
 requires = ["setuptools>=68"]
